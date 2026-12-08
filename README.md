@@ -70,8 +70,8 @@ which is the only view with a sheet to fold; the four lists read both archives e
 - **Include defunct teams**, for Yugoslavia, Czechoslovakia, East Germany, the Saar, South
   Vietnam and South Yemen.
 - **Three kinds of empty, told apart.** Never met, had not happened yet at the scrubbed year,
-  and never played anyone at all. Brunei, Montserrat, Oman, San Marino, Somalia and Yemen have
-  never played a women's international.
+  and never played anyone at all — a handful of members have still never played a women's
+  international, and the fact strip names whichever ones that currently is.
 - **Keyboard and screen-reader access.** Arrow keys walk the cells, Enter opens a head-to-head,
   and a live region reads out whatever the focus lands on.
 - **Everything is in the URL,** so any view can be linked, bookmarked or captioned. *Copy link*
