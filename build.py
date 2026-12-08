@@ -1111,41 +1111,69 @@ def derive_only() -> int:
 
 
 # --- Main --------------------------------------------------------------------
-def check_fixture_sources(out: Path = OUT) -> int:
-    """Exit non-zero when the upcoming feed has emptied out. Returns a process exit code.
+def fixture_source_problems(out: Path = OUT) -> list[str]:
+    """Which fixture sources have stopped answering. Empty list means all is well.
 
-    Everything else the refresh commits comes from archives that are always there. The
-    fixture feed is the one part standing on a live third party, so it is the one part that
-    can go quietly to nothing — which it did, for a month, because an empty list is a
-    perfectly valid artifact and every check passed. With 211 members and two thirds of the
-    pairings never played, a genuinely empty two-year calendar does not happen; an empty one
-    means a source stopped answering.
+    The first version of this asked whether the upcoming list was empty, which confuses two
+    different things. ESPN going dark is a breakage. A calendar with no first-ever meetings
+    on it is just football: the men's list emptied the day after the November 2026 window,
+    with ESPN healthily reporting 112 scheduled fixtures, none of them between two nations
+    that had never met. That rang the alarm every day for eighteen days, and the noise
+    buried a real failure when it finally arrived.
 
-    The data is committed before this runs. The point is not to block the refresh — the
-    match archives should keep flowing whatever ESPN is doing — it is to turn the run red so
-    the failure notification actually fires."""
+    So the question is whether the source answered, not whether the answer was interesting.
+    fixtureSourcesDown() in app.js decides the same thing for the page; keep them agreed."""
     up = json.loads((out / "upcoming.json").read_text(encoding="utf-8"))
     sources = up.get("sources") or {}
     bad = []
     for g in ("men", "women"):
-        if up.get(g):
+        h = sources.get(g)
+        if h is None:
+            # An artifact written before source health was recorded. Fall back to the old,
+            # blunter signal rather than pass something we cannot actually examine.
+            if not up.get(g):
+                bad.append(f"{g}: no fixtures, and no source record to say why")
             continue
-        h = sources.get(g) or {}
+        answered = h.get("requests", 0) - h.get("failed", 0)
+        if (answered and h.get("events")) or h.get("martj42"):
+            continue
         bad.append(
-            f"{g}: no scheduled first meetings at all. ESPN answered "
-            f"{h.get('requests', 0) - h.get('failed', 0)}/{h.get('requests', '?')} requests"
-            + (f" (failures: {h['why']})" if h.get("why") else "")
+            f"{g}: nothing came back. ESPN answered {answered}/{h.get('requests', '?')} "
+            f"requests" + (f" (failures: {h['why']})" if h.get("why") else "")
             + f" and returned {h.get('events', '?')} events; martj42 listed "
               f"{h.get('martj42', '?')} fixtures in advance.")
-    if not bad:
-        log(f"  fixture sources OK: men {len(up['men'])}, women {len(up['women'])}")
-        return 0
+    return bad
+
+
+def check_fixture_sources(out: Path = OUT) -> int:
+    """Exit non-zero when a fixture source has stopped answering. Returns an exit code.
+
+    The data is committed before this runs. The point is not to block the refresh — the
+    match archives should keep flowing whatever ESPN is doing — it is to turn the run red
+    so the failure notification fires."""
+    up = json.loads((out / "upcoming.json").read_text(encoding="utf-8"))
+    bad = fixture_source_problems(out)
     for line in bad:
         # A workflow annotation, so the reason survives into the run summary and the API.
         print(f"::error title=Upcoming fixtures have no source::{line}", flush=True)
-    log("  The site still builds; the fixture feed, the Upcoming highlight and the RSS/JSON "
-        "feeds are empty until a source answers again.")
-    return 1
+    if bad:
+        log("  The site still builds; the fixture feed, the Upcoming highlight and the "
+            "RSS/JSON feeds are empty until a source answers again.")
+        return 1
+
+    sources = up.get("sources") or {}
+    for g in ("men", "women"):
+        h = sources.get(g) or {}
+        if up.get(g):
+            continue
+        # Worth saying out loud, but not worth waking anybody: between windows this is
+        # simply what the calendar looks like.
+        log(f"  note: no {g}'s first-ever meetings scheduled. The source is answering "
+            f"({h.get('events', '?')} events, {h.get('fixtures', '?')} scheduled fixtures) "
+            f"— none of them between two nations that have never met.")
+    log(f"  fixture sources OK: men {len(up.get('men', []))}, "
+        f"women {len(up.get('women', []))}")
+    return 0
 
 
 def main() -> int:

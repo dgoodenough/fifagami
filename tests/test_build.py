@@ -215,7 +215,16 @@ class TestEspnQueryShape(unittest.TestCase):
 class TestFixtureSourceCheck(unittest.TestCase):
     """The refresh commits whatever the build produced, and an empty fixture list is a
     perfectly valid artifact — which is how the feature shipped blank for a month without
-    one check going red. check_fixture_sources is the thing that now notices."""
+    one check going red.
+
+    The catch is that empty has two causes, and only one is a fault. A source that has
+    stopped answering is a breakage; a calendar with no first-ever meetings on it is just
+    the gap between international windows. Confusing them cost eighteen days of false
+    alarms, which is what was drowning out the real failure underneath."""
+
+    ALIVE = {"requests": 63, "failed": 3, "events": 1052, "fixtures": 112, "martj42": 0}
+    DEAD = {"requests": 63, "failed": 63, "events": 0, "fixtures": 0,
+            "why": {"HTTP 400": 63}, "martj42": 0}
 
     def _artifact(self, payload):
         import tempfile
@@ -223,23 +232,48 @@ class TestFixtureSourceCheck(unittest.TestCase):
         (d / "upcoming.json").write_text(json.dumps(payload), encoding="utf-8")
         return d
 
-    def test_passes_when_both_archives_have_fixtures(self):
+    def test_quiet_when_both_sources_answer(self):
         d = self._artifact({"men": [[1, 2, "2030-01-01", "Friendly"]],
-                            "women": [[3, 4, "2030-02-02", "Friendly"]]})
+                            "women": [[3, 4, "2030-02-02", "Friendly"]],
+                            "sources": {"men": self.ALIVE, "women": self.ALIVE}})
+        self.assertEqual(build.fixture_source_problems(d), [])
+
+    def test_an_empty_calendar_is_not_a_fault(self):
+        """November 2026: the men's window is played out, ESPN is reporting 112 scheduled
+        fixtures, and not one of them is between two nations that have never met."""
+        d = self._artifact({"men": [], "women": [[3, 4, "2030-02-02", "F"]],
+                            "sources": {"men": self.ALIVE, "women": self.ALIVE}})
+        self.assertEqual(build.fixture_source_problems(d), [])
         self.assertEqual(build.check_fixture_sources(d), 0)
 
-    def test_fails_when_an_archive_is_empty(self):
-        for payload in ({"men": [], "women": [[3, 4, "2030-02-02", "F"]]},
-                        {"men": [[1, 2, "2030-01-01", "F"]], "women": []},
-                        {"men": [], "women": []}):
-            with self.subTest(payload=payload):
-                self.assertEqual(build.check_fixture_sources(self._artifact(payload)), 1)
+    def test_a_silent_source_is(self):
+        d = self._artifact({"men": [], "women": [[3, 4, "2030-02-02", "F"]],
+                            "sources": {"men": self.DEAD, "women": self.ALIVE}})
+        problems = build.fixture_source_problems(d)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("men", problems[0])
+        self.assertEqual(build.check_fixture_sources(d), 1)
+
+    def test_a_source_that_answers_with_nothing_at_all_is_too(self):
+        """A renamed league slug: every request succeeds and every one is empty."""
+        renamed = {"requests": 63, "failed": 0, "events": 0, "fixtures": 0, "martj42": 0}
+        d = self._artifact({"men": [], "women": [],
+                            "sources": {"men": renamed, "women": renamed}})
+        self.assertEqual(len(build.fixture_source_problems(d)), 2)
+
+    def test_martj42_alone_is_enough(self):
+        """ESPN can be down without the feature being down, if the archive is listing
+        fixtures in advance — which it does around a tournament draw."""
+        carried = dict(self.DEAD, martj42=7)
+        d = self._artifact({"men": [[1, 2, "2030-01-01", "F"]], "women": [],
+                            "sources": {"men": carried, "women": carried}})
+        self.assertEqual(build.fixture_source_problems(d), [])
 
     def test_survives_an_artifact_written_before_source_health_existed(self):
-        """The committed upcoming.json predates the `sources` block; the check still has to
-        reach a verdict rather than blow up on the missing key."""
+        """Older upcoming.json files have no `sources` block; the check still has to reach
+        a verdict rather than blow up on the missing key."""
         d = self._artifact({"men": [], "women": []})
-        self.assertEqual(build.check_fixture_sources(d), 1)
+        self.assertEqual(len(build.fixture_source_problems(d)), 2)
 
 
 class TestFeeds(unittest.TestCase):
@@ -337,7 +371,17 @@ class TestStories(unittest.TestCase):
         silent = sorted(names[m["id"]] for m in members if m["id"] not in played)
         self.assertGreater(len(silent), 0,
                            "the empty women's rows are a story the app tells explicitly")
-        self.assertIn("San Marino", silent)
+        # Members allowed to be on this list — not required to be. A nation leaving it is
+        # a fact about football, not a broken build: San Marino played their first women's
+        # international in December 2026, and an assertIn pinning their name froze the
+        # daily refresh for two days until somebody looked. A nation *joining* the list is
+        # the opposite — that is the women's archive losing matches — so the assertion is
+        # one-directional, and names stay here after they debut.
+        allowed_silent = {"Brunei", "Montserrat", "Oman", "San Marino", "Somalia", "Yemen"}
+        self.assertLessEqual(
+            set(silent), allowed_silent,
+            "a member with no women's internationals that this list did not expect — "
+            "either a genuine new case to add here, or the archive has lost matches")
 
     def test_one_off_fixtures_exist_in_bulk(self):
         """The one-offs view needs a decent population to be worth a tab."""
