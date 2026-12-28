@@ -98,7 +98,7 @@ jobs:
                   if isinstance(ev, str): print("FAILED", a, ev); continue
                   for e in ev:
                       t = (e.get("status") or {}).get("type") or {}
-                      kinds["past" if e["date"][:10] < today else "future", t.get("name"), t.get("state"), t.get("completed"), build.espn_event_played(e)] += 1
+                      kinds["past" if e["date"][:10] < today else "future", t.get("name"), t.get("state"), t.get("completed"), build.espn_event_state(e)] += 1
                       if "Kyrgyz" in e.get("name", "") and e["date"][:10] >= today: print("KGZ", e["date"], e["name"])
           for k, n in sorted(kinds.items(), key=str): print("KIND", *k, n)
           m = {x["id"]: x["name"] for x in json.load(open("docs/data/members.json"))["members"]}
