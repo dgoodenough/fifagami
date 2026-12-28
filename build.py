@@ -120,7 +120,7 @@ FOTMOB_ALIASES = {
 ESPN_SLUGS_MEN = [
     "fifa.world", "fifa.worldq.uefa", "fifa.worldq.conmebol", "fifa.worldq.concacaf",
     "fifa.worldq.afc", "fifa.worldq.caf", "fifa.worldq.ofc", "fifa.wcq.ply",
-    "fifa.friendly", "fifa.confederations_cup",
+    "fifa.friendly",
     "uefa.euro", "uefa.euroq", "uefa.nations",
     "conmebol.america", "concacaf.gold", "concacaf.gold_qual", "concacaf.nations.league",
     "caf.nations", "caf.nations_qual", "afc.asian.cup", "afc.cupq",
@@ -161,6 +161,7 @@ ESPN_ALIASES = {
     "Kyrgyz Republic": "Kyrgyzstan",
     "Macao": "Macau",
     "Sao Tome and Principe": "São Tomé and Príncipe",
+    "Sao Tome E Principe": "São Tomé and Príncipe",
     "St. Kitts and Nevis": "Saint Kitts and Nevis",
     "St. Lucia": "Saint Lucia",
     "St. Vincent and the Grenadines": "Saint Vincent and the Grenadines",
@@ -288,28 +289,33 @@ def espn_scoreboard_url(slug: str, year: int) -> str:
             f"/scoreboard?dates={year}&limit={ESPN_PAGE_LIMIT}")
 
 
-def espn_event_played(ev: dict) -> bool:
-    """Did this game actually finish? Postponed and cancelled games also sit in the past."""
+def espn_event_state(ev: dict) -> str:
+    """"played", "off" or "open". A game that was postponed or cancelled keeps its original
+    date, in the past or the future, so the date alone says nothing about whether it is on."""
     status = ev.get("status") or (ev.get("competitions") or [{}])[0].get("status") or {}
     kind = status.get("type") or {}
     called_off = ("POSTPONED", "CANCELED", "CANCELLED", "ABANDONED", "SUSPENDED")
-    return bool(kind.get("completed")) and not any(w in kind.get("name", "") for w in called_off)
+    if any(word in kind.get("name", "") for word in called_off):
+        return "off"
+    return "played" if kind.get("completed") else "open"
 
 
-def collect_espn_events(events: list, comp_name: str, today: date, out: dict) -> None:
+def collect_espn_events(events: list, comp_name: str, today: date, out: dict) -> set:
     """Fold a response into `out`, {(nameA, nameB): (date, comp)}, earliest meeting first.
 
     That is the earliest scheduled game or the earliest recent one that was played. A played
     one keeps its real date, so a pair the archive has not caught up with stays on record as
     having met that day ("result pending" in the app) and its return leg is never announced
-    as a first meeting."""
+    as a first meeting. Returns the pairs with a game still to come."""
+    scheduled = set()
     since = (today - timedelta(days=ESPN_LOOKBACK_DAYS)).isoformat()
     for ev in events:
         dt = ev.get("date", "")[:10]
         if not dt or dt < since:
             continue
-        if dt < today.isoformat() and not espn_event_played(ev):
-            continue                             # postponed, cancelled, or no result yet
+        state = espn_event_state(ev)
+        if state == "off" or (state == "open" and dt < today.isoformat()):
+            continue                             # not happening then, or no result yet
         try:
             teams = ev["competitions"][0]["competitors"]
             names = [t["team"]["displayName"].strip() for t in teams]
@@ -319,8 +325,11 @@ def collect_espn_events(events: list, comp_name: str, today: date, out: dict) ->
             continue
         na, nb = (ESPN_ALIASES.get(n, n) for n in names)
         key = tuple(sorted((na, nb)))
+        if state == "open":
+            scheduled.add(key)
         if key not in out or dt < out[key][0]:
             out[key] = (dt, comp_name)
+    return scheduled
 
 
 def fetch_espn_fixtures(gender: str) -> tuple[dict[tuple[str, str], tuple[str, str]], dict]:
@@ -347,6 +356,7 @@ def fetch_espn_fixtures(gender: str) -> tuple[dict[tuple[str, str], tuple[str, s
                        (today + timedelta(days=ESPN_HORIZON_DAYS)).year + 1))
 
     out: dict[tuple[str, str], tuple[str, str]] = {}
+    scheduled: set[tuple[str, str]] = set()
     fails = 0
     events = 0
     why: dict[str, int] = {}
@@ -367,12 +377,11 @@ def fetch_espn_fixtures(gender: str) -> tuple[dict[tuple[str, str], tuple[str, s
             events += len(data.get("events") or [])
             comp_name = ((data.get("leagues") or [{}])[0].get("name")
                          or slug).strip()
-            collect_espn_events(data.get("events") or [], comp_name, today, out)
+            scheduled |= collect_espn_events(data.get("events") or [], comp_name, today, out)
     total_reqs = len(slugs) * len(years)
-    scheduled = sum(1 for dt, _ in out.values() if dt >= today.isoformat())
     health = {"requests": total_reqs, "failed": fails, "events": events,
-              "fixtures": scheduled, "why": why}
-    log(f"  ESPN {gender}: {scheduled} scheduled fixtures from {events} events "
+              "fixtures": len(scheduled), "why": why}
+    log(f"  ESPN {gender}: {len(scheduled)} scheduled fixtures from {events} events "
         f"({len(slugs)} comps x {len(years)} years, {fails} failed requests"
         + (f": {why}" if why else "") + ")")
     if total_reqs and fails == total_reqs:

@@ -257,6 +257,11 @@ class TestFirstMeetingDates(unittest.TestCase):
                                 self._event("2026-11-16", "Togo", "Benin"))
             self.assertEqual(got[("Benin", "Togo")][0], "2026-11-16")
 
+    def test_a_postponed_game_is_not_on_the_calendar(self):
+        """ESPN leaves it listed under the date it will no longer be played on."""
+        self.assertEqual(
+            self._collect(self._event("2026-11-20", "Benin", "Togo", "STATUS_POSTPONED")), {})
+
     def test_old_games_are_left_to_the_archive(self):
         self.assertEqual(
             self._collect(self._event("2026-01-05", "Benin", "Togo", "STATUS_FULL_TIME", True)),
