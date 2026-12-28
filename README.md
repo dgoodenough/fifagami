@@ -84,7 +84,7 @@ which is the only view with a sheet to fold; the four lists read both archives e
 | Men's internationals, 1872–present, ~49k matches | [martj42/international_results](https://github.com/martj42/international_results) |
 | Women's internationals, 1969–present, ~12k matches | [martj42/womens-international-results](https://github.com/martj42/womens-international-results) |
 | Historical team renames | `former_names.csv` (martj42) |
-| Current FIFA ranking, men's and women's | [FotMob](https://www.fotmob.com/fifaranking/men), mirroring the official ranking |
+| Current FIFA ranking, men's and women's | Wikipedia's data pages for the [men's](https://en.wikipedia.org/wiki/Module:SportsRankings/data/FIFA_World_Rankings) and [women's](https://en.wikipedia.org/wiki/Module:SportsRankings/data/FIFA_Women%27s_World_Rankings) tables, copied from FIFA |
 | Scheduled internationals | ESPN public scoreboard API |
 | Confederation membership | [cnc8/fifa-world-ranking](https://github.com/cnc8/fifa-world-ranking) |
 | FIFA code to ISO 3166-1 | `data/iso2.csv` |
@@ -94,7 +94,7 @@ which is the only view with a sheet to fold; the four lists read both archives e
 **Current FIFA members only**, 211 teams, unless you switch on defunct sides.
 
 **Names are reconciled across three sources.** They disagree: `Côte d'Ivoire` against
-`Ivory Coast`, `Korea Republic` against `South Korea`, FotMob's `USA` and `Turkiye` and
+`Ivory Coast`, `Korea Republic` against `South Korea`, ESPN's `Türkiye` and
 `Czechia`. `build.py` resolves them, and `former_names.csv` folds historical names into the
 modern team, so `Zaïre` counts as DR Congo and `Upper Volta` as Burkina Faso. USSR resolves to
 Russia and Serbia & Montenegro to Serbia, following the source's lineage. Teams that are
@@ -102,7 +102,8 @@ neither a current member nor a curated defunct side, mostly non-FIFA territories
 Martinique and Jersey, are excluded, and the build prints all of them.
 
 **Rankings are current and per-gender**, pulled at build time. The publication date is recorded
-in `members.json` and shown in the app footer. If the source stops answering, the last ranks
+in `members.json` and shown in the app footer. The build takes a table only once
+it has stood unedited for a day and its ranks and points agree; otherwise, the last ranks
 are kept under their own date and the daily refresh says so. About 14 members have never been given a women's
 ranking; under *Rank by* they sort last on the women's table and on the average, which is an
 average only where there are two numbers to take it of. The default — the better of a team's
@@ -207,7 +208,7 @@ carries meaning: red is never, green is played, yellow is scheduled.
 ## Credits
 
 Match data © the [martj42](https://github.com/martj42) datasets. Rankings via
-[FotMob](https://www.fotmob.com). Upcoming fixtures via [ESPN](https://www.espn.com/soccer/).
+[Wikipedia](https://en.wikipedia.org) ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)). Upcoming fixtures via [ESPN](https://www.espn.com/soccer/).
 Confederation mapping from [cnc8/fifa-world-ranking](https://github.com/cnc8/fifa-world-ranking).
 Concept inspired by [Scorigami](https://nflscorigami.com) (Jon Bois). Code under the
 [MIT License](LICENSE).

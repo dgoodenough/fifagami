@@ -1,6 +1,6 @@
 name: Refresh data
 
-# Keeps the live site current: re-pulls the latest martj42 matches + FotMob ranking daily,
+# Keeps the live site current: re-pulls the latest martj42 matches + FIFA rankings daily,
 # rebuilds the JSON, and commits it if anything changed (which redeploys GitHub Pages).
 on:
   schedule:

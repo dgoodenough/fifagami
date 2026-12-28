@@ -7,6 +7,7 @@ Pipeline:
        - martj42/international_results        -> men's match results + former_names
        - martj42/womens-international-results  -> women's match results
        - cnc8/fifa-world-ranking               -> confederation + men's FIFA rank snapshot
+       - Wikipedia's ranking data pages        -> current FIFA rankings, men's and women's
   2. Build the canonical "current FIFA member" table (name, code, confederation, rank)
      from the latest ranking snapshot, reconciling ranking names to match-data names.
   3. Normalise every match team name (former-name folding + aliases) so it resolves to a
@@ -30,10 +31,12 @@ import csv
 import json
 import re
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
@@ -44,9 +47,8 @@ OUT = ROOT / "docs" / "data"
 
 # --- Sources -----------------------------------------------------------------
 # Match data + former names: martj42 (updated regularly — re-run with --refresh for newer
-# matches). Confederation + membership: cnc8 snapshot (confederation is stable). Current FIFA
-# ranking (both genders): FotMob, which mirrors the official ranking and, unlike FIFA's own
-# gated API, is directly fetchable. cnc8's men's rank is kept only as an offline fallback.
+# matches). Confederation + membership: cnc8 snapshot (confederation is stable); its men's rank
+# is only an offline fallback. The current FIFA rankings come from RANKING_PAGES, below.
 SOURCES = {
     "results_men.csv":
         "https://raw.githubusercontent.com/martj42/international_results/master/results.csv",
@@ -56,14 +58,6 @@ SOURCES = {
         "https://raw.githubusercontent.com/martj42/womens-international-results/master/results.csv",
     "fifa_ranking_men.csv":
         "https://raw.githubusercontent.com/cnc8/fifa-world-ranking/master/fifa_ranking-2020-12-10.csv",
-    "fotmob_men_ranking.json":
-        "https://www.fotmob.com/api/data/fifarankings/ranking?gender=men",
-    "fotmob_women_ranking.json":
-        "https://www.fotmob.com/api/data/fifarankings/ranking?gender=women",
-    "fotmob_men_period.json":
-        "https://www.fotmob.com/api/data/fifarankings/period?gender=men",
-    "fotmob_women_period.json":
-        "https://www.fotmob.com/api/data/fifarankings/period?gender=women",
 }
 
 CONFED_ORDER = ["AFC", "CAF", "CONCACAF", "CONMEBOL", "OFC", "UEFA"]
@@ -97,22 +91,20 @@ MATCH_NAME_FIXUPS = {
     "U.S. Virgin Islands": "United States Virgin Islands",
 }
 
-# FotMob ranking team name -> canonical member name (only the ones that differ).
-FOTMOB_ALIASES = {
-    "USA": "United States",
-    "UAE": "United Arab Emirates",
-    "Turkiye": "Turkey",
-    "Czechia": "Czech Republic",
-    "Ireland": "Republic of Ireland",
-    "Chinese Taipei": "Taiwan",
-    "Curacao": "Curaçao",
-    "Macao": "Macau",
-    "Sao Tome and Principe": "São Tomé and Príncipe",
-    "Central African Rep.": "Central African Republic",
-    "Saint Vincent and The Grenadines": "Saint Vincent and the Grenadines",
-    "St. Kitts and Nevis": "Saint Kitts and Nevis",
-    "U.S. Virgin Islands": "United States Virgin Islands",
+# --- Current FIFA rankings ----------------------------------------------------
+# FIFA has no public API, and FotMob, which used to supply these, began answering 401 on
+# 2026-12-02. Wikipedia keeps each full table, with its edition date and FIFA codes, as the
+# data page its own ranking templates read. Text there is CC BY-SA 4.0; credited in the footer.
+RANKING_PAGES = {
+    "men": "Module:SportsRankings/data/FIFA World Rankings",
+    "women": "Module:SportsRankings/data/FIFA Women's World Rankings",
 }
+# Anyone can edit a wiki. Vandalism of these pages has been undone within the hour, so take
+# the newest revision that stood for a day rather than whatever is there right now.
+RANKING_SETTLE_HOURS = 24
+RANKING_MIN_TEAMS = {"men": 200, "women": 180}
+# Codes the page spells differently from ours.
+RANKING_CODES = {"KOS": "KVX", "SGP": "SIN"}
 
 # --- ESPN fixtures (supplementary source for upcoming games) -----------------
 # ESPN's public scoreboard API (no key) lists scheduled internationals further out than
@@ -211,14 +203,113 @@ def download_sources(force: bool = False) -> None:
             with urllib.request.urlopen(req, timeout=60) as r:
                 dest.write_bytes(r.read())
         except Exception as e:  # noqa: BLE001
-            # FotMob rankings are best-effort (load_ranking falls back to last-known/cnc8);
-            # for anything else keep a cached copy if we have one, else fail hard.
-            if fname.startswith("fotmob"):
-                log(f"  WARN: {fname} fetch failed ({e}); falling back")
-            elif dest.exists():
+            if dest.exists():
                 log(f"  WARN: {fname} fetch failed ({e}); using cached copy")
             else:
                 raise
+
+
+def wikipedia_revisions(**query) -> list[dict]:
+    """One call to the MediaWiki API, returning a page's revisions."""
+    req = urllib.request.Request(
+        "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
+            "action": "query", "format": "json", "formatversion": "2", "maxlag": "5",
+            "prop": "revisions", **query}),
+        headers={"User-Agent": "football-rankings-refresh/1.0 (daily; python-urllib)"})
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read())["query"]["pages"][0]["revisions"]
+        except urllib.error.HTTPError as e:
+            # Runners share addresses, so a 429 is often somebody else's doing. Wait as long
+            # as we are told to.
+            if e.code not in (429, 503) or attempt == 3:
+                raise
+            wait = e.headers.get("Retry-After") or ""
+            time.sleep(min(int(wait) if wait.isdigit() else 10, 60))
+    raise AssertionError("unreachable")
+
+
+def settled_revision(revisions: list[dict], now: datetime) -> dict | None:
+    """The newest revision that went RANKING_SETTLE_HOURS without being replaced.
+
+    Not simply the newest one of that age: vandalism undone in minutes is old enough too,
+    and would be picked on the one day its few minutes fell across the cutoff."""
+    until = now
+    for rev in sorted(revisions, key=lambda r: r["timestamp"], reverse=True):
+        since = datetime.fromisoformat(rev["timestamp"].replace("Z", "+00:00"))
+        if until - since >= timedelta(hours=RANKING_SETTLE_HOURS):
+            return rev
+        until = since
+    return None
+
+
+def download_rankings(force: bool = False) -> None:
+    """Fetch both ranking pages into data/raw. Best effort: load_ranking carries on with the
+    last good ranks if this fails, and --check-rankings says so."""
+    for gender, title in RANKING_PAGES.items():
+        dest = RAW / f"ranking_{gender}.json"
+        if dest.exists() and not force:
+            log(f"  cached  {dest.name}")
+            continue
+        log(f"  fetch   {dest.name}  <-  en.wikipedia.org {title}")
+        try:
+            history = wikipedia_revisions(titles=title, rvprop="ids|timestamp", rvlimit="50")
+            rev = settled_revision(history, datetime.now(timezone.utc))
+            if rev is None:
+                raise ValueError("no revision has stood long enough")
+            page = wikipedia_revisions(revids=rev["revid"], rvprop="content", rvslots="main")
+            dest.write_text(json.dumps({
+                "fetched": date.today().isoformat(), "revision": rev["timestamp"],
+                "text": page[0]["slots"]["main"]["content"]}), encoding="utf-8")
+        except Exception as e:  # noqa: BLE001
+            log(f"  WARN: {dest.name} fetch failed ({e}); falling back")
+
+
+def parse_ranking_page(text: str, gender: str) -> tuple[dict[str, int], date]:
+    """(FIFA code -> rank, edition date) from a ranking data page. Raises ValueError on a
+    table that does not hang together, which is what a half-finished or bad edit looks like."""
+    def section(name: str) -> str:
+        found = re.search(rf"^data\.{name}\s*=\s*\{{(.*?)^\s*\}}", text, re.S | re.M)
+        if not found:
+            raise ValueError(f"no data.{name}")
+        return found.group(1)
+
+    when = re.search(r"^data\.updated\s*=\s*\{\s*day\s*=\s*(\d+)\s*,\s*month\s*=\s*['\"](\w+)['\"]"
+                     r"\s*,\s*year\s*=\s*(\d+)", text, re.M)
+    if not when:
+        raise ValueError("no edition date")
+    edition = datetime.strptime(" ".join(when.groups()), "%d %B %Y").date()
+    if edition > date.today():
+        raise ValueError(f"edition is dated in the future: {edition}")
+
+    codes = {name: code for code, name in
+             re.findall(r'\{\s*"([A-Z]{3})"\s*,\s*"([^"]+)"\s*\}', section("alias"))}
+    # { "Spain", rank, movement, points }
+    rows = re.findall(r'\{\s*"([^"]+)"\s*,\s*(\d+)\s*,[^,{}]*,\s*([\d.]+)\s*\}',
+                      section("rankings"))
+    if len(rows) < RANKING_MIN_TEAMS[gender]:
+        raise ValueError(f"only {len(rows)} teams")
+    unknown = [name for name, _, _ in rows if name not in codes]
+    if unknown:
+        raise ValueError(f"teams with no FIFA code: {unknown}")
+
+    ranks, points = [int(r) for _, r, _ in rows], [float(p) for _, _, p in rows]
+    if points != sorted(points, reverse=True):
+        raise ValueError("points are not in order")
+    for place, rank in enumerate(ranks, 1):
+        # Level teams share a rank, so a rank repeats the one above or equals its place.
+        if rank != place and (place == 1 or rank != ranks[place - 2]):
+            raise ValueError(f"rank {rank} in place {place}")
+    out = {RANKING_CODES.get(codes[name], codes[name]): rank
+           for (name, _, _), rank in zip(rows, ranks)}
+    if len(out) != len(rows):
+        raise ValueError("a team is listed twice")
+    return out, edition
+
+
+def ranking_label(gender: str, edition: date, teams: int) -> str:
+    return (f"FIFA {gender}'s ranking, {edition.day} {edition:%b %Y} ({teams} teams)")
 
 
 def read_csv(path: Path, encoding: str = "utf-8") -> list[dict]:
@@ -395,36 +486,31 @@ def fetch_espn_fixtures(gender: str) -> tuple[dict[tuple[str, str], tuple[str, s
 
 
 # --- Step 2: canonical member table ------------------------------------------
-def load_ranking(gender: str) -> tuple[dict[str, int], str | None, str | None]:
+def load_ranking(gender: str, names: dict[str, str]) -> tuple[dict[str, int], str | None, str | None]:
     """Return (canonical_name -> rank, source label, day a source last answered).
 
-    Priority: a hand-maintained data/ranking_<gender>.csv override, else the current FotMob
-    ranking, else whatever the last build had. The day is None when nobody is being asked,
-    which is the case for the override."""
+    Priority: a hand-maintained data/ranking_<gender>.csv override, else the current
+    ranking page, else whatever the last build had. The day is None when nobody is being asked,
+    which is the case for the override. `names` maps FIFA codes to member names."""
     override = REF / f"ranking_{gender}.csv"
     if override.exists():
         ranks = {r["name"].strip(): int(r["rank"]) for r in read_csv(override)}
         return ranks, f"data/ranking_{gender}.csv ({len(ranks)} teams)", None
 
-    fm = RAW / f"fotmob_{gender}_ranking.json"
-    if fm.exists():
+    saved = RAW / f"ranking_{gender}.json"
+    if saved.exists():
         try:
-            data = json.loads(fm.read_text(encoding="utf-8"))
-            ranks = {FOTMOB_ALIASES.get(row["name"], row["name"]): int(row["rank"])
-                     for row in data}
-            label = ""
-            per = RAW / f"fotmob_{gender}_period.json"
-            if per.exists():
-                p = json.loads(per.read_text(encoding="utf-8"))
-                if p:
-                    label = " " + p[0].get("periodName", "")
-            # The file's own date, not today's: a local rebuild can be reading an old copy.
-            asked = date.fromtimestamp(fm.stat().st_mtime).isoformat()
-            return ranks, f"FotMob/FIFA {gender}'s ranking{label} ({len(ranks)} teams)", asked
+            doc = json.loads(saved.read_text(encoding="utf-8"))
+            by_code, edition = parse_ranking_page(doc["text"], gender)
+            strangers = sorted(set(by_code) - set(names))
+            if strangers:
+                raise ValueError(f"codes that are not FIFA members: {strangers}")
+            ranks = {names[code]: rank for code, rank in by_code.items()}
+            return ranks, ranking_label(gender, edition, len(ranks)), doc["fetched"]
         except Exception as e:  # noqa: BLE001
-            log(f"  WARN: could not parse FotMob {gender} ranking ({e})")
+            log(f"  WARN: {gender}'s ranking page rejected ({e}); keeping the last good ranks")
 
-    # FotMob unavailable: keep the last-known ranks from the previously built members.json,
+    # No usable page: keep the last-known ranks from the previously built members.json,
     # and keep saying which edition they are and when a source last vouched for them. This
     # used to relabel them "last build's ranking", which threw away the one fact a reader
     # could have noticed the staleness by.
@@ -479,9 +565,10 @@ def build_members() -> tuple[list[dict], dict[str, int], dict]:
         log(f"  members_extra.csv: +{added} member(s) absent from the ranking snapshot")
 
     # Overlay current FIFA rankings (men's + women's). The cnc8 men's rank set above is the
-    # offline fallback; FotMob (or a drop-in CSV) supplies the current numbers.
-    men_rank, men_src, men_checked = load_ranking("men")
-    wom_rank, wom_src, wom_checked = load_ranking("women")
+    # offline fallback; the ranking pages (or a drop-in CSV) supply the current numbers.
+    names = {m["code"]: m["name"] for m in members}
+    men_rank, men_src, men_checked = load_ranking("men", names)
+    wom_rank, wom_src, wom_checked = load_ranking("women", names)
     member_names = {m["name"] for m in members}
     for m in members:
         if m["name"] in men_rank:
@@ -1295,6 +1382,7 @@ def main() -> int:
 
     log("[1/6] Downloading sources...")
     download_sources(force="--refresh" in sys.argv)
+    download_rankings(force="--refresh" in sys.argv)
 
     log("[2/6] Building canonical member table...")
     members, name_to_id, rmeta = build_members()
