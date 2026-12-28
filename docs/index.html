@@ -210,6 +210,15 @@
 
     <div id="timeline-slot"></div>
 
+    <div id="game-bar" hidden>
+      <span class="lbl" id="game-lbl">Count</span>
+      <div class="seg" id="game-tabs" role="tablist" aria-labelledby="game-lbl">
+        <button type="button" role="tab" data-game="both" class="active" aria-selected="true" tabindex="0">Both</button>
+        <button type="button" role="tab" data-game="men" aria-selected="false" tabindex="-1">Men's</button>
+        <button type="button" role="tab" data-game="women" aria-selected="false" tabindex="-1">Women's</button>
+      </div>
+    </div>
+
     <section id="view-grid" class="view" aria-label="Fixture grid">
       <div id="canvas-wrap">
         <canvas id="grid" tabindex="0" role="application"

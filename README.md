@@ -33,14 +33,15 @@ teams appear once above it in the men's game and once below it in the women's.
 Every view obeys the same controls. The confederation filter, the ticked teams and the
 timeline scrubber narrow all five. Filter to CONMEBOL, scrub to 1950, open *One-offs*, and you
 have the South American pairs that had met exactly once by 1950. The fold belongs to the grid,
-which is the only view with a sheet to fold; the four lists read both archives either way.
+which is the only view with a sheet to fold; *One-offs*, *Near misses* and *Connect*
+have their own switch for counting both games together, the men's, or the women's.
 
 | View | What it shows |
 | --- | --- |
 | **Grid** | The 211×211 matrix. |
 | **Fixtures** | Pairings that have never met and have a date on the calendar, with a countdown. Also published as a [feed](#syndication). |
-| **One-offs** | Pairings played exactly once across both archives, oldest first. Egypt beat Lithuania 10–0 in 1924 and the two have not met since. |
-| **Near misses** | Pairs that have never met in either game, ranked by opponents they already share. The pair at the top has more than seventy in common. |
+| **One-offs** | Pairings played exactly once, oldest first. Egypt beat Lithuania 10–0 in 1924 and the two have not met since. |
+| **Near misses** | Pairs that have never met, ranked by opponents they already share. The pair at the top has more than seventy in common, and has never met in either game. |
 | **Connect** | Tonga's men have played a dozen countries at most, and still reaches every other national team on earth within three matches. |
 
 ## What it does

@@ -152,6 +152,67 @@ pageTest("facts agree with the pages they link to", "?view=oneoffs", async page 
   assert.deepEqual(stat("misses"), [await big()]);
 });
 
+{
+  // What each list should hold, worked out from the matrices for one game or for both.
+  const games = { both: ["men", "women"], men: ["men"], women: ["women"] };
+  const total = game => {
+    const sum = new Map();
+    for (const g of games[game]) for (const [k, v] of played[g]) sum.set(k, (sum.get(k) || 0) + v.n);
+    return sum;
+  };
+  const once = game => num([...total(game).values()].filter(n => n === 1).length);
+  const topShared = game => {
+    const met = new Map(members.map(m => [m.id, new Set()]));
+    for (const k of total(game).keys()) {
+      const [i, j] = k.split(",").map(Number);
+      met.get(i).add(j); met.get(j).add(i);
+    }
+    let best = 0;
+    for (const [i, a] of met) for (const [j, b] of met) {
+      if (i < j && !a.has(j)) best = Math.max(best, [...a].filter(x => b.has(x)).length);
+    }
+    return String(best);
+  };
+
+  pageTest("the lists can count one game or both", "?view=oneoffs", async page => {
+    const big = () => text(page, "#headline .big");
+    const pick = game => page.click(`#game-tabs [data-game="${game}"]`);
+    assert.equal(await big(), once("both"));
+    for (const game of ["women", "men"]) {
+      await pick(game);
+      assert.equal(await big(), once(game));
+      await page.waitForURL(new RegExp(`g=${game}`));
+    }
+    await page.click('#views [data-view="misses"]');         // the choice carries over
+    assert.equal(await big(), topShared("men"));
+    await pick("women");
+    assert.equal(await big(), topShared("women"));
+    await pick("both");
+    assert.equal(await big(), topShared("both"));
+    await page.waitForURL(url => !url.searchParams.has("g"));
+    await page.click('#views [data-view="grid"]');
+    assert.ok(await page.locator("#game-bar").isHidden());
+  });
+
+  pageTest("a link to one game opens on it", "?view=oneoffs&g=women", async page => {
+    assert.equal(await text(page, "#headline .big"), once("women"));
+    assert.equal(await page.locator('#game-tabs [aria-selected="true"]').getAttribute("data-game"),
+                 "women");
+  });
+
+  pageTest("Connect only walks through the game chosen", "?view=path&g=women", async page => {
+    const [a, b] = await page.evaluate(() => [S.path.a, S.path.b]);
+    const hops = await page.locator("#view-path .lv-row").evaluateAll(rows =>
+      rows.map(r => [+r.dataset.a, +r.dataset.b].sort((x, y) => x - y).join()));
+    if (hops.length) {
+      for (const hop of hops) assert.ok(played.women.has(hop), `women never played ${hop}`);
+    } else {
+      const idle = id => ![...played.women.keys()].some(k => k.split(",").includes(String(id)));
+      assert.ok(idle(a) || idle(b), "no chain, though both teams have played");
+    }
+  });
+}
+
 pageTest("Connect survives an empty filter, and recovers", "?view=path", async page => {
   await page.click("#confed-none");
   assert.match(await text(page, "#view-path"), /No teams are in the current filter/);
@@ -191,3 +252,10 @@ pageTest("a phone gets the grid without sideways scrolling", "", async page => {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.ok(await page.locator("#grid").isVisible());
 }, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+
+pageTest("the game switch fits a phone", "?view=oneoffs", async page => {
+  const cramped = await page.locator("#game-tabs button").evaluateAll(all => all
+    .filter(b => b.scrollWidth > b.clientWidth || b.getBoundingClientRect().right > innerWidth)
+    .map(b => b.textContent));
+  assert.deepEqual(cramped, []);
+}, { viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true });
