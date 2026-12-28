@@ -14,6 +14,10 @@ const BAND = 13;                     // px confederation colour strip at outer e
 const MIN_CELL = 1;                  // px: small enough that 211 columns fit a phone
 const CONFEDS = ["AFC", "CAF", "CONCACAF", "CONMEBOL", "OFC", "UEFA"];
 const VIEWS = ["grid", "fixtures", "oneoffs", "misses", "path"];
+// The lists that can be read for one game or for both. The grid shows both by construction,
+// and Fixtures is already in two groups.
+const GAME_VIEWS = ["oneoffs", "misses", "path"];
+const GAMES = ["both", "men", "women"];
 const TAP_LEGIBLE = 18;              // px cell size a tap zooms to when cells are too small
 const MOBILE_Q = "(max-width: 720px)";
 
@@ -37,6 +41,7 @@ const S = {
   // view options
   view: "grid",
   folded: false,                     // the square folded in half along its diagonal
+  game: "both",                      // "both" | "men" | "women": what GAME_VIEWS count
   sort: "confed",                    // "confed" | "rank" | "matches" | "alpha"
   rankBy: "best",                    // "best" | "men" | "women" | "avg" — see rankOf()
   showConfeds: new Set(),
@@ -493,7 +498,7 @@ const isFiltered = () =>
   S.manual.size > 0 || S.showConfeds.size < S.confedOrder.length;
 // Everything a derived view depends on. Cache keys and re-render triggers hang off this.
 function scopeKey() {
-  return [S.includeDefunct ? "d" : "", present() ? "now" : S.year,
+  return [S.game, S.includeDefunct ? "d" : "", present() ? "now" : S.year,
           [...S.showConfeds].sort().join("|"), [...S.manual].sort().join("|")].join("~");
 }
 // Two separate clauses, because some sentences already name the year and doubling up reads
@@ -1233,9 +1238,13 @@ const genderWord = (gender = "both") =>
    fine in a tooltip. The list views need the other thing — a name for the body of data
    behind the number they print — and getting that wrong is how they ended up labelling a
    men's-only figure "senior". */
-function archiveLabel() { return "men's and women's combined"; }
-// The archives every view reads, now that the sheet carries both.
-const activeArchives = () => ["men", "women"];
+function archiveLabel() {
+  return S.game === "both" ? "men's and women's combined" : genderWord(S.game);
+}
+// Both archives, for the sheet and the head-to-head card, which always carry the two...
+const ARCHIVES = ["men", "women"];
+// ...and the ones the list on screen has been asked to count.
+const viewArchives = () => (S.game === "both" ? ARCHIVES : [S.game]);
 
 function summaryHtml(sum) {
   const cls = sum.upcoming ? "up" : sum.silent ? "silent" : sum.predebut ? "pre" : "n";
@@ -1524,7 +1533,7 @@ function openPair(aId, bId) {
     const db = card.querySelector(".db");
     if (db && card.dataset.token === token) db.textContent = "Couldn't load match details.";
   };
-  const genders = activeArchives();
+  const genders = ARCHIVES;
   Promise.all(genders.map(ensureMatches))
     .then(datasets => {
       if (card.dataset.token !== token) return;
@@ -1665,7 +1674,7 @@ function graph() {
   const key = scopeKey();
   if (_graphCache && _graphCache.key === key) return _graphCache;
 
-  // Only the teams the filters admit, only the archives the toggle selects, and only the
+  // Only the teams the filters admit, only the archives the switch selects, and only the
   // meetings that had happened by the scrubbed year — so "never played" and "opponents in
   // common" mean the same thing here as they do on the grid.
   const ids = scopeMembers().map(m => m.id);
@@ -1674,7 +1683,7 @@ function graph() {
   const bits = new Uint32Array(n * W);
   const adj = ids.map(() => []);
   const has = (a, b) => (bits[a * W + (b >> 5)] >>> (b & 31)) & 1;
-  for (const g of activeArchives()) {
+  for (const g of viewArchives()) {
     for (const k of S.pairs[g].keys()) {
       const comma = k.indexOf(",");
       const idA = +k.slice(0, comma), idB = +k.slice(comma + 1);
@@ -1690,13 +1699,13 @@ function graph() {
   _graphCache = { key, ids, pos, n, W, bits, adj };
   return _graphCache;
 }
-// Have these two met in ANY archive the current toggle covers, as of the scrubbed year?
+// Have these two met in ANY archive the switch covers, as of the scrubbed year?
 function metInView(a, b) {
-  return activeArchives().some(g => metAsOf(a, b, g));
+  return viewArchives().some(g => metAsOf(a, b, g));
 }
-// Total meetings across the archives the toggle covers, as of the scrubbed year.
+// Total meetings across the archives the switch covers, as of the scrubbed year.
 function countInView(a, b) {
-  return activeArchives().reduce((t, g) => t + countAsOf(a, b, g), 0);
+  return viewArchives().reduce((t, g) => t + countAsOf(a, b, g), 0);
 }
 function popcount(v) {
   v = v - ((v >> 1) & 0x55555555);
@@ -1846,12 +1855,12 @@ function fixtureSourcesDown() {
 
 /* One-offs — pairs that met exactly once and never again. */
 function oneOffPairs() {
-  // Candidate keys across both archives, so "met exactly once" means once in total rather
-  // than once in the men's game.
+  // Candidate keys from every archive being counted, so with both of them "met exactly
+  // once" means once in total rather than once in either.
   const seen = new Set();
   const rows = [];
   const inScope = new Set(scopeMembers().map(m => m.id));
-  for (const g of activeArchives()) {
+  for (const g of viewArchives()) {
     for (const [key, val] of S.pairs[g]) {
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1860,7 +1869,7 @@ function oneOffPairs() {
       if (countInView(lo, hi) !== 1) continue;
       // The single meeting's year: whichever archive holds it.
       let year = val[1];
-      for (const g2 of activeArchives()) {
+      for (const g2 of viewArchives()) {
         if (countAsOf(lo, hi, g2) === 1) { const p2 = S.pairs[g2].get(key); year = p2 && p2[1]; }
       }
       rows.push({ lo, hi, year });
@@ -1975,7 +1984,7 @@ function renderPath() {
   } else if (!path) {
     const undebuted = [S.path.a, S.path.b]
       .map(id => S.byId.get(id))
-      .filter(m => m && (!hasAnyMatches(m.id) || notYetDebuted(m.id)));
+      .filter(m => m && (!hasAnyMatches(m.id, S.game) || notYetDebuted(m.id, S.game)));
     const why = undebuted.length
       ? `${esc(undebuted.map(m => m.name).join(" and "))} had not played anyone
          ${present() ? "in this archive" : `by ${S.year}`}.`
@@ -1987,11 +1996,11 @@ function renderPath() {
   } else {
     const hops = [];
     for (let i = 0; i < path.length - 1; i++) {
-      const p = lookup(path[i], path[i + 1]);
+      const last = Math.max(...viewArchives().map(g => lastMetAsOf(path[i], path[i + 1], g) || 0));
       const n = countInView(path[i], path[i + 1]);
       hops.push(pairRowHtml(path[i], path[i + 1],
         `<span class="lv-when">${n}</span>`
-        + `<span class="lv-sub">${pl(n, "meeting")}${p && p[2] && present() ? ` · last ${p[2]}` : ""}</span>`));
+        + `<span class="lv-sub">${pl(n, "meeting")}${last && present() ? ` · last ${last}` : ""}</span>`));
     }
     const degrees = path.length - 1;
     body = `<p class="path-sum"><b>${degrees}</b> ${pl(degrees, "degree")} of separation.</p>`
@@ -2237,9 +2246,10 @@ function applyView(view, { push = true, focus = true } = {}) {
   });
   document.body.dataset.view = view;
   syncFactStrip();
+  syncGame();
   /* Timeline, legend, the fold and the grid-only toggles belong to the grid. The fold is
-     the shape of the sheet, and a list has no sheet to fold; the four list views read both
-     archives either way, which is what the folded sheet is made of. */
+     the shape of the sheet, and a list has no sheet to fold; three of the lists
+     have a switch of their own for which game to count. */
   const gridOnly = view === "grid";
   const foldCtl = $("fold-ctl");
   if (foldCtl) foldCtl.hidden = !gridOnly;
@@ -2264,6 +2274,28 @@ function applyView(view, { push = true, focus = true } = {}) {
   if (push) writeUrl();
 }
 
+/* Which game One-offs, Near misses and Connect are counting. "Never met" is a different
+   question in each: Canada and Sweden's men never have, and their women do regularly. */
+function syncGame() {
+  $("game-bar").hidden = !GAME_VIEWS.includes(S.view);
+  document.querySelectorAll("#game-tabs button").forEach(b => {
+    const on = b.dataset.game === S.game;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+    b.tabIndex = on ? 0 : -1;
+  });
+}
+function setGame(game) {
+  if (game === S.game) return;
+  S.game = game;
+  syncGame();
+  refreshListView();
+  const host = $(`view-${S.view}`);
+  if (host) host.scrollTop = 0;                  // it is a different list now
+  announce($("headline").textContent);
+  writeUrl();
+}
+
 /* ---------- URL state ----------
    Every choice on the page is in the query string, so a view can be linked, bookmarked and
    screenshotted with its caption intact. replaceState, not pushState: scrubbing a year
@@ -2274,6 +2306,7 @@ function writeUrl() {
   _urlTimer = setTimeout(() => {
     const p = new URLSearchParams();
     if (S.view !== "grid") p.set("view", S.view);
+    if (S.game !== "both" && GAME_VIEWS.includes(S.view)) p.set("g", S.game);
     if (S.folded) p.set("fold", "1");
     if (S.sort !== "confed") p.set("sort", S.sort);
     if (S.rankBy !== "best") p.set("rank", S.rankBy);
@@ -2299,7 +2332,8 @@ function readUrl() {
 
   /* ?fold=1 is the folded sheet. Links written before the fold used ?g=both for the two
      archives read together, which is what folded now shows; ?g=men and ?g=women asked for a
-     single archive, and land on the unfolded sheet that carries both. */
+     single archive: on the lists that have the switch they still do, and anywhere else they
+     land on the view that carries both. */
   S.folded = p.get("fold") === "1" || p.get("g") === "both";
   const sort = p.get("sort");
   if (["confed", "rank", "matches", "alpha"].includes(sort)) S.sort = sort;
@@ -2321,6 +2355,7 @@ function readUrl() {
     if (S.byId.has(b)) S.path.b = b;
   }
   S.view = VIEWS.includes(p.get("view")) ? p.get("view") : defaultView();
+  S.game = GAME_VIEWS.includes(S.view) && GAMES.includes(p.get("g")) ? p.get("g") : "both";
   // ?pair=lo,hi deep-links straight to a head-to-head (the feed's links use it).
   const pair = ids("pair");
   if (pair.length === 2 && S.byId.has(pair[0]) && S.byId.has(pair[1])) {
@@ -2471,6 +2506,7 @@ function setFolded(folded) {
 function buildControls() {
   wireTabs($("fold-tabs"), btn => foldTo(btn.dataset.fold === "shut"));
   wireTabs($("views"), btn => applyView(btn.dataset.view));
+  wireTabs($("game-tabs"), btn => setGame(btn.dataset.game));
   setFolded(S.folded);
 
   const sortSel = $("sort");
@@ -2675,7 +2711,7 @@ function updateUpcomingCount() {
   const el = $("upcoming-count");
   if (!el) return;
   // Both halves of the split square can carry a highlight, so count across both archives.
-  const n = activeArchives().reduce((t, g) =>
+  const n = ARCHIVES.reduce((t, g) =>
     t + [...S.upcoming[g].values()].filter(([d]) => d >= S.today).length, 0);
   el.textContent = n ? `${n}` : "";
   const pip = $("views-fixtures-pip");
