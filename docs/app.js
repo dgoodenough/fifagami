@@ -351,6 +351,16 @@ function countAsOf(a, b, gender = "both") {
   while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] <= S.year) lo = m + 1; else hi = m; }
   return lo;
 }
+// The latest year a pair had met in by the scrubber year, or 0. Null while years_*.json is
+// still on its way and the answer is not yet knowable.
+function lastMetAsOf(a, b, gender) {
+  const p = lookup(a, b, gender);
+  if (!p || !metAsOf(a, b, gender)) return 0;
+  if (present() || p[2] <= S.year) return p[2] || 0;
+  const ys = S.yearsByPair[gender];
+  if (!ys) return null;
+  return (ys.get(pairKey(a, b)) || []).reduce((last, y) => (y <= S.year ? y : last), 0);
+}
 // True once the exact per-year counts are available for the active dataset.
 function countsExact() {
   return present() || !!(S.yearsByPair.men && S.yearsByPair.women);
@@ -393,9 +403,16 @@ function notYetDebuted(id, gender = "both") {
 
 /* The slim per-pair meeting years. Only tooltips and the detail card need this, so it is
    fetched in the background on the first scrub and the grid never blocks on it. */
-async function ensureYears(gender) {
+const _yearsLoading = {};              // one download each, however many callers are waiting
+function ensureYears(gender) {
   const g = dataGender(gender);
-  if (S.yearsByPair[g]) return;
+  if (S.yearsByPair[g]) return Promise.resolve();
+  if (!_yearsLoading[g]) {
+    _yearsLoading[g] = loadYears(g).finally(() => { delete _yearsLoading[g]; });
+  }
+  return _yearsLoading[g];
+}
+async function loadYears(g) {
   const data = await fetch(`data/years_${g}.json` + VBUST).then(r => r.json());
   const map = new Map();
   for (const k in data.pairs) {                 // stored delta-encoded; expand to absolute
@@ -1574,11 +1591,20 @@ function renderTeamFocus(teamId) {
   let pool = S.members.filter(m => m.id !== teamId);
   if (S.includeDefunct) pool = pool.concat(S.defunct.members.filter(m => m.id !== teamId));
 
+  /* The scrubber is on screen beside this list, so the list answers for the same year. Who
+     had met whom is known at once; how often, and when last, waits on the per-pair years. */
+  const exact = countsExact();
+  if (!exact) {
+    ensureYearsForView().then(() => {
+      if (S.view === "grid" && S.manual.size === 1 && S.manual.has(teamId)) renderTeamFocus(teamId);
+    });
+  }
+  const by = present() ? "" : ` by ${S.year}`;
   const rows = pool.map(o => {
-    const pm = lookup(teamId, o.id, "men"), pw = lookup(teamId, o.id, "women");
-    const mc = pm ? pm[0] : 0, wc = pw ? pw[0] : 0;
-    return { o, mc, wc, total: mc + wc, cat: (mc > 0 ? 1 : 0) | (wc > 0 ? 2 : 0),
-             last: Math.max(pm ? pm[2] : 0, pw ? pw[2] : 0) || null };
+    const mc = countAsOf(teamId, o.id, "men"), wc = countAsOf(teamId, o.id, "women");
+    return { o, mc, wc, total: mc + wc, cat: metCategory(teamId, o.id),
+             last: exact ? Math.max(lastMetAsOf(teamId, o.id, "men"),
+                                    lastMetAsOf(teamId, o.id, "women")) || null : null };
   }).sort((a, b) => b.total - a.total || a.o.name.localeCompare(b.o.name));
 
   const played = rows.filter(r => r.cat);
@@ -1589,24 +1615,26 @@ function renderTeamFocus(teamId) {
 
   const row = r => {
     const dot = catColor(r.cat);
-    const title = `men's: ${r.mc || "never"} · women's: ${r.wc || "never"}`;
+    const title = exact ? `men's: ${r.mc || "never"} · women's: ${r.wc || "never"}${by}` : "";
     return `<button type="button" class="tf-row${r.total ? "" : " none"}" data-opp="${r.o.id}" `
       + `title="${esc(title)}">`
       + `<span class="tf-dot" style="background:${esc(dot)}"></span>`
       + `<span class="tf-name">${esc(teamLabel(r.o))}</span>`
       + `<span class="tf-bar"><span style="width:${Math.round(100 * r.total / maxC)}%"></span></span>`
-      + `<span class="tf-n">${r.total || "—"}</span>`
+      + `<span class="tf-n">${r.total ? (exact ? r.total : "…") : "—"}</span>`
       + `<span class="tf-last">${r.last || ""}</span></button>`;
   };
 
   const head =
-    `<div class="tf-title">${esc(teamLabel(team))} — opponents by game played in</div>
+    `<div class="tf-title">${esc(teamLabel(team))} — opponents by game played in${esc(asOfNote())}</div>
      <div class="tf-sum"><b style="color:var(--both)">${played.filter(r => r.cat === 3).length}</b> both ·
        <b style="color:var(--men-only)">${played.filter(r => r.cat === 1).length}</b> men's-only ·
        <b style="color:var(--women-only)">${played.filter(r => r.cat === 2).length}</b> women's-only ·
        <b class="never">${never.length}</b> neither</div>`;
 
-  const neverLabel = "Never met in either";
+  const neverLabel = `Never met in either${by}`;
+  const oldList = panel.querySelector(".tf-list");
+  const keep = !panel.hidden && oldList ? oldList.scrollTop : 0;   // a scrub is not a new page
   panel.innerHTML =
     `<div class="tf-head">${head}</div>`
     + `<div class="tf-list">${played.map(row).join("")}`
@@ -1617,13 +1645,14 @@ function renderTeamFocus(teamId) {
     if (b) openPair(teamId, +b.dataset.opp);
   };
   panel.hidden = false;
+  panel.querySelector(".tf-list").scrollTop = keep;
 
   const headline = $("headline");
   headline.classList.add("combined");
   headline.classList.remove("allplayed", "played");
   const both = played.filter(r => r.cat === 3).length;
   headline.innerHTML = `<span class="big">${both}</span>`
-    + `<span class="rest">opponents <b>${esc(team.name)}</b> has met in <b>both</b> games — `
+    + `<span class="rest">opponents <b>${esc(team.name)}</b> ${present() ? "has" : "had"} met in <b>both</b> games${by} — `
     + `${played.filter(r => r.cat === 1).length} men's-only, `
     + `${played.filter(r => r.cat === 2).length} women's-only, ${never.length} never met.</span>`;
 }
@@ -1928,10 +1957,11 @@ function renderPath() {
   const host = $("view-path");
   const pool = scopeMembers().slice().sort((a, b) => a.name.localeCompare(b.name));
   const g = graph();
-  if (S.path.a == null || !g.pos.has(S.path.a)) {
+  // With nobody in the filter there is nobody to default to; leave the last picks alone.
+  if (pool.length && (S.path.a == null || !g.pos.has(S.path.a))) {
     S.path.a = (pool.find(m => m.name === "Tonga") || pool[0]).id;
   }
-  if (S.path.b == null || !g.pos.has(S.path.b)) {
+  if (pool.length && (S.path.b == null || !g.pos.has(S.path.b))) {
     S.path.b = (pool.find(m => m.name === "Brazil") || pool[pool.length - 1]).id;
   }
   const opts = sel => pool.map(m =>
@@ -2160,7 +2190,7 @@ function headlinePath(headline) {
   const path = (S.path.a != null && S.path.b != null)
     ? shortestPath(g, S.path.a, S.path.b) : null;
   const A = S.byId.get(S.path.a), B = S.byId.get(S.path.b);
-  if (!A || !B || A.id === B.id) {
+  if (!g.n || !A || !B || A.id === B.id) {
     headline.innerHTML = `<span class="big">—</span>`
       + `<span class="rest">Pick two teams to connect through matches actually played.</span>`;
     return;
@@ -2316,7 +2346,8 @@ function setYear(y, { redraw = true } = {}) {
   if (scrub && +scrub.value !== S.year) scrub.value = String(S.year);
   setYearLabel();
   updateStats();
-  if (redraw) draw();
+  if (S.view === "grid" && S.manual.size === 1) renderTeamFocus([...S.manual][0]);
+  else if (redraw) draw();
   if (S.view !== "grid" && !S.playing) refreshListView();   // too heavy to redo mid-playback
   writeUrl();
   // Exact per-year counts are only needed by tooltips; fetch them in the background so

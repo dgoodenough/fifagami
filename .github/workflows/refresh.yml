@@ -72,3 +72,9 @@ jobs:
       # the site must still redeploy whatever ESPN is doing.
       - name: Check the fixture sources are still answering
         run: python build.py --check-fixtures
+
+      # Its own step, so stale rankings and a dead fixture feed never hide each other. Warns
+      # every day and fails on Mondays; see check_ranking_sources for why.
+      - name: Check the ranking source is still answering
+        if: ${{ !cancelled() && steps.commit.outcome == 'success' }}
+        run: python build.py --check-rankings

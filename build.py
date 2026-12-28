@@ -120,7 +120,7 @@ FOTMOB_ALIASES = {
 ESPN_SLUGS_MEN = [
     "fifa.world", "fifa.worldq.uefa", "fifa.worldq.conmebol", "fifa.worldq.concacaf",
     "fifa.worldq.afc", "fifa.worldq.caf", "fifa.worldq.ofc", "fifa.wcq.ply",
-    "fifa.friendly", "fifa.confederations_cup",
+    "fifa.friendly",
     "uefa.euro", "uefa.euroq", "uefa.nations",
     "conmebol.america", "concacaf.gold", "concacaf.gold_qual", "concacaf.nations.league",
     "caf.nations", "caf.nations_qual", "afc.asian.cup", "afc.cupq",
@@ -140,6 +140,10 @@ ESPN_SLUGS_WOMEN = [
 # calendar years now, and a year arrives in one request instead of seven.
 ESPN_HORIZON_DAYS = 730
 ESPN_PAGE_LIMIT = 1000
+# How far back to look for games already played. The archives run behind — the women's by
+# months at times — and until a first meeting reaches them, the return leg looks like the
+# first meeting. ESPN knows better, so it is asked.
+ESPN_LOOKBACK_DAYS = 183
 
 # ESPN displayName -> canonical member name (only the ones that differ).
 ESPN_ALIASES = {
@@ -154,8 +158,10 @@ ESPN_ALIASES = {
     "Côte d'Ivoire": "Ivory Coast",
     "Chinese Taipei": "Taiwan",
     "Curacao": "Curaçao",
+    "Kyrgyz Republic": "Kyrgyzstan",
     "Macao": "Macau",
     "Sao Tome and Principe": "São Tomé and Príncipe",
+    "Sao Tome E Principe": "São Tomé and Príncipe",
     "St. Kitts and Nevis": "Saint Kitts and Nevis",
     "St. Lucia": "Saint Lucia",
     "St. Vincent and the Grenadines": "Saint Vincent and the Grenadines",
@@ -250,6 +256,16 @@ def load_flags() -> dict[str, str]:
     return flags
 
 
+def load_team_ids() -> dict[str, int]:
+    """FIFA code -> permanent team id, from data/team_ids.csv."""
+    with open(REF / "team_ids.csv", encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(line for line in f if not line.startswith("#")))
+    ids = {r["code"].strip(): int(r["id"]) for r in rows}
+    if len(ids) != len(rows) or len(set(ids.values())) != len(rows):
+        raise BuildError("data/team_ids.csv repeats a code or an id")
+    return ids
+
+
 def year_of(datestr: str) -> int | None:
     try:
         return int(datestr[:4])
@@ -273,8 +289,52 @@ def espn_scoreboard_url(slug: str, year: int) -> str:
             f"/scoreboard?dates={year}&limit={ESPN_PAGE_LIMIT}")
 
 
+def espn_event_state(ev: dict) -> str:
+    """"played", "off" or "open". A game that was postponed or cancelled keeps its original
+    date, in the past or the future, so the date alone says nothing about whether it is on."""
+    status = ev.get("status") or (ev.get("competitions") or [{}])[0].get("status") or {}
+    kind = status.get("type") or {}
+    called_off = ("POSTPONED", "CANCELED", "CANCELLED", "ABANDONED", "SUSPENDED")
+    if any(word in kind.get("name", "") for word in called_off):
+        return "off"
+    return "played" if kind.get("completed") else "open"
+
+
+def collect_espn_events(events: list, comp_name: str, today: date, out: dict) -> set:
+    """Fold a response into `out`, {(nameA, nameB): (date, comp)}, earliest meeting first.
+
+    That is the earliest scheduled game or the earliest recent one that was played. A played
+    one keeps its real date, so a pair the archive has not caught up with stays on record as
+    having met that day ("result pending" in the app) and its return leg is never announced
+    as a first meeting. Returns the pairs with a game still to come."""
+    scheduled = set()
+    since = (today - timedelta(days=ESPN_LOOKBACK_DAYS)).isoformat()
+    for ev in events:
+        dt = ev.get("date", "")[:10]
+        if not dt or dt < since:
+            continue
+        state = espn_event_state(ev)
+        if state == "off" or (state == "open" and dt < today.isoformat()):
+            continue                             # not happening then, or no result yet
+        try:
+            teams = ev["competitions"][0]["competitors"]
+            names = [t["team"]["displayName"].strip() for t in teams]
+        except (KeyError, IndexError, TypeError):
+            continue
+        if len(names) != 2:
+            continue
+        na, nb = (ESPN_ALIASES.get(n, n) for n in names)
+        key = tuple(sorted((na, nb)))
+        if state == "open":
+            scheduled.add(key)
+        if key not in out or dt < out[key][0]:
+            out[key] = (dt, comp_name)
+    return scheduled
+
+
 def fetch_espn_fixtures(gender: str) -> tuple[dict[tuple[str, str], tuple[str, str]], dict]:
-    """Scheduled internationals from ESPN's public scoreboard, {(nameA, nameB): (date, comp)}.
+    """Scheduled and recently played internationals from ESPN's public scoreboard,
+    {(nameA, nameB): (date, comp)}; see collect_espn_events for which date a pair gets.
     Names are ESPN displayNames run through ESPN_ALIASES (not yet validated against members).
     Entirely best-effort: any slug/chunk failure is skipped so the build never breaks on ESPN.
 
@@ -289,12 +349,14 @@ def fetch_espn_fixtures(gender: str) -> tuple[dict[tuple[str, str], tuple[str, s
     # all-requests-failed guard below will surface it instead of silently emptying the list.
     ua = "curl/8.4.0"
     today = date.today()
-    # Every calendar year the horizon touches. A year with nothing scheduled in it costs one
+    # Every calendar year the lookback and the horizon touch. A year with nothing scheduled in it costs one
     # request and answers 200 with no events, which is cheaper than working out in advance
     # which years a competition runs in — and it keeps the list whole across New Year.
-    years = list(range(today.year, (today + timedelta(days=ESPN_HORIZON_DAYS)).year + 1))
+    years = list(range((today - timedelta(days=ESPN_LOOKBACK_DAYS)).year,
+                       (today + timedelta(days=ESPN_HORIZON_DAYS)).year + 1))
 
     out: dict[tuple[str, str], tuple[str, str]] = {}
+    scheduled: set[tuple[str, str]] = set()
     fails = 0
     events = 0
     why: dict[str, int] = {}
@@ -315,31 +377,17 @@ def fetch_espn_fixtures(gender: str) -> tuple[dict[tuple[str, str], tuple[str, s
             events += len(data.get("events") or [])
             comp_name = ((data.get("leagues") or [{}])[0].get("name")
                          or slug).strip()
-            for ev in data.get("events", []):
-                dt = ev.get("date", "")[:10]
-                if not dt or dt < today.isoformat():
-                    continue                     # only future fixtures from ESPN
-                try:
-                    teams = ev["competitions"][0]["competitors"]
-                    names = [t["team"]["displayName"].strip() for t in teams]
-                except (KeyError, IndexError, TypeError):
-                    continue
-                if len(names) != 2:
-                    continue
-                na, nb = (ESPN_ALIASES.get(n, n) for n in names)
-                key = tuple(sorted((na, nb)))
-                if key not in out or dt < out[key][0]:   # keep the earliest meeting
-                    out[key] = (dt, comp_name)
+            scheduled |= collect_espn_events(data.get("events") or [], comp_name, today, out)
     total_reqs = len(slugs) * len(years)
     health = {"requests": total_reqs, "failed": fails, "events": events,
-              "fixtures": len(out), "why": why}
-    log(f"  ESPN {gender}: {len(out)} scheduled fixtures from {events} events "
+              "fixtures": len(scheduled), "why": why}
+    log(f"  ESPN {gender}: {len(scheduled)} scheduled fixtures from {events} events "
         f"({len(slugs)} comps x {len(years)} years, {fails} failed requests"
         + (f": {why}" if why else "") + ")")
     if total_reqs and fails == total_reqs:
         log(f"  WARNING: ESPN {gender} — ALL {total_reqs} requests failed ({why}); the feed "
             f"is down or blocking us (upcoming FIFAGami will rely on martj42 alone).")
-    elif not out:
+    elif not scheduled:
         log(f"  WARNING: ESPN {gender} — {total_reqs - fails} requests answered and returned "
             f"{events} events, but no scheduled fixtures came out of them. If the answers "
             f"are empty, the league slugs may have been renamed.")
@@ -347,13 +395,16 @@ def fetch_espn_fixtures(gender: str) -> tuple[dict[tuple[str, str], tuple[str, s
 
 
 # --- Step 2: canonical member table ------------------------------------------
-def load_ranking(gender: str) -> tuple[dict[str, int], str | None]:
-    """Return (canonical_name -> rank, source label). Priority: a hand-maintained
-    data/ranking_<gender>.csv override, else the cached current FotMob ranking."""
+def load_ranking(gender: str) -> tuple[dict[str, int], str | None, str | None]:
+    """Return (canonical_name -> rank, source label, day a source last answered).
+
+    Priority: a hand-maintained data/ranking_<gender>.csv override, else the current FotMob
+    ranking, else whatever the last build had. The day is None when nobody is being asked,
+    which is the case for the override."""
     override = REF / f"ranking_{gender}.csv"
     if override.exists():
         ranks = {r["name"].strip(): int(r["rank"]) for r in read_csv(override)}
-        return ranks, f"data/ranking_{gender}.csv ({len(ranks)} teams)"
+        return ranks, f"data/ranking_{gender}.csv ({len(ranks)} teams)", None
 
     fm = RAW / f"fotmob_{gender}_ranking.json"
     if fm.exists():
@@ -367,12 +418,16 @@ def load_ranking(gender: str) -> tuple[dict[str, int], str | None]:
                 p = json.loads(per.read_text(encoding="utf-8"))
                 if p:
                     label = " " + p[0].get("periodName", "")
-            return ranks, f"FotMob/FIFA {gender}'s ranking{label} ({len(ranks)} teams)"
+            # The file's own date, not today's: a local rebuild can be reading an old copy.
+            asked = date.fromtimestamp(fm.stat().st_mtime).isoformat()
+            return ranks, f"FotMob/FIFA {gender}'s ranking{label} ({len(ranks)} teams)", asked
         except Exception as e:  # noqa: BLE001
             log(f"  WARN: could not parse FotMob {gender} ranking ({e})")
 
-    # FotMob unavailable (e.g. blocked in CI): keep the last-known ranks from the previously
-    # built members.json so an auto-refresh never silently downgrades the ordering.
+    # FotMob unavailable: keep the last-known ranks from the previously built members.json,
+    # and keep saying which edition they are and when a source last vouched for them. This
+    # used to relabel them "last build's ranking", which threw away the one fact a reader
+    # could have noticed the staleness by.
     prev = OUT / "members.json"
     if prev.exists():
         try:
@@ -380,10 +435,11 @@ def load_ranking(gender: str) -> tuple[dict[str, int], str | None]:
             key = "mens_rank" if gender == "men" else "womens_rank"
             ranks = {m["name"]: m[key] for m in data.get("members", []) if m.get(key)}
             if ranks:
-                return ranks, f"last build's ranking ({len(ranks)} teams)"
+                return (ranks, data.get(f"ranking_{gender}"),
+                        (data.get("ranking_checked") or {}).get(gender))
         except Exception:  # noqa: BLE001
             pass
-    return {}, None
+    return {}, None, None
 
 
 def build_members() -> tuple[list[dict], dict[str, int], dict]:
@@ -424,8 +480,8 @@ def build_members() -> tuple[list[dict], dict[str, int], dict]:
 
     # Overlay current FIFA rankings (men's + women's). The cnc8 men's rank set above is the
     # offline fallback; FotMob (or a drop-in CSV) supplies the current numbers.
-    men_rank, men_src = load_ranking("men")
-    wom_rank, wom_src = load_ranking("women")
+    men_rank, men_src, men_checked = load_ranking("men")
+    wom_rank, wom_src, wom_checked = load_ranking("women")
     member_names = {m["name"] for m in members}
     for m in members:
         if m["name"] in men_rank:
@@ -448,15 +504,22 @@ def build_members() -> tuple[list[dict], dict[str, int], dict]:
         log(f"  flags: {len(members) - len(unflagged)}/{len(members)} teams have one "
             f"(no emoji flag for: {', '.join(unflagged)})")
 
-    # Stable default ordering: confederation, then men's rank (unranked last), then name.
+    # File order: confederation, then men's rank (unranked last), then name. The order moves
+    # with the rankings; the ids must not, so they come from a file and not from position.
     members.sort(key=lambda m: (CONFED_ORDER.index(m["confed"]),
                                 m["mens_rank"] if m["mens_rank"] is not None else 10**9,
                                 m["name"]))
-    for i, m in enumerate(members):
-        m["id"] = i
+    team_ids = load_team_ids()
+    missing = [f"{m['name']} ({m['code']})" for m in members if m["code"] not in team_ids]
+    if missing:
+        raise BuildError(f"no permanent id for {', '.join(missing)}: add each to the end of "
+                         f"data/team_ids.csv with the next free number")
+    for m in members:
+        m["id"] = team_ids[m["code"]]
 
     name_to_id = {m["name"]: m["id"] for m in members}
-    meta = {"confed_snapshot": snapshot, "ranking_men": men_src, "ranking_women": wom_src}
+    meta = {"confed_snapshot": snapshot, "ranking_men": men_src, "ranking_women": wom_src,
+            "ranking_checked": {"men": men_checked, "women": wom_checked}}
     return members, name_to_id, meta
 
 
@@ -709,6 +772,14 @@ def build_facts(members: list[dict], matrices: dict, details: dict) -> list[dict
             opponents[g][a].add(b)
             opponents[g][b].add(a)
 
+    # One-offs, Near misses, Connect and the single-team page all read the two archives
+    # together, so a fact that links to one of them has to count the same way. Quoting the
+    # men's figure over a combined list is how "Canada and Sweden have never played" came to
+    # link to a page their thirteen women's meetings had rightly kept them off.
+    total = {k: counts["men"].get(k, 0) + counts["women"].get(k, 0)
+             for k in counts["men"].keys() | counts["women"].keys()}
+    met = {i: opponents["men"][i] | opponents["women"][i] for i in ids}
+
     facts: list[dict] = []
 
     def add(stat, text, url, archive="men", never=()):
@@ -740,10 +811,11 @@ def build_facts(members: list[dict], matrices: dict, details: dict) -> list[dict
             never=[(a["id"], b["id"])])
 
     # 2. The oldest fixture that happened once and never again.
-    ones = sorted(((first_year["men"][k], k) for k, c in counts["men"].items() if c == 1))
+    ones = sorted((first_year[g][k], k, g) for k, c in total.items() if c == 1
+                  for g in ("men", "women") if k in counts[g])
     if ones:
-        year, k = ones[0]
-        detail = details["men"].get(f"{k[0]},{k[1]}") or []
+        year, k, g = ones[0]
+        detail = details[g].get(f"{k[0]},{k[1]}") or []
         score = ""
         if len(detail) == 1 and len(detail[0]) >= 3:
             score = f" It finished {detail[0][1]}-{detail[0][2]}."
@@ -751,17 +823,16 @@ def build_facts(members: list[dict], matrices: dict, details: dict) -> list[dict
             f"{name(k[0])} played {name(k[1])}, and neither has played the other since."
             f"{score} It is the oldest fixture in international football still waiting on "
             f"a rematch.",
-            "?view=oneoffs")
+            "?view=oneoffs", archive="both")
 
     # 3. How many pairs have met exactly once, ever.
-    n_once = sum(1 for c in counts["men"].values() if c == 1)
-    add(f"{n_once:,}",
-        "men's pairings have been played exactly once in the history of the game. One "
-        "match, no rematch.",
-        "?view=oneoffs")
+    add(f"{len(ones):,}",
+        "pairings have been played exactly once in the history of the game, men's and "
+        "women's together. One match, no rematch.",
+        "?view=oneoffs", archive="both")
 
     # 4. Degrees of separation. Most of the grid is empty and the graph is still tiny.
-    adj = {i: opponents["men"][i] for i in ids}
+    adj = met
     diameter, longest = 0, None
     for src in ids:
         dist = {src: 0}
@@ -792,15 +863,15 @@ def build_facts(members: list[dict], matrices: dict, details: dict) -> list[dict
                     f"But {name(lonely)} has played {via}. No two national teams anywhere "
                     f"are more than {diameter} such steps apart.",
                     f"?view=path&path={lonely},{target}",
-                    never=[(lonely, target)])
+                    archive="both", never=[(lonely, target)])
 
     # 5. The loneliest team in the archive.
-    lonely = min(ids, key=lambda i: len(opponents["men"][i]))
-    add(str(len(opponents["men"][lonely])),
+    lonely = min(ids, key=lambda i: len(met[i]))
+    add(str(len(met[lonely])),
         f"countries is the complete list of opponents {name(lonely)} has faced since its "
-        f"first international. The other {n - 1 - len(opponents['men'][lonely])} FIFA "
+        f"first international, men's or women's. The other {n - 1 - len(met[lonely])} FIFA "
         f"members it has never played.",
-        f"?teams={lonely}")
+        f"?teams={lonely}", archive="both")
 
     # 6. The most-played fixture in the world.
     top = sorted(counts["men"].items(), key=lambda kv: -kv[1])
@@ -833,18 +904,20 @@ def build_facts(members: list[dict], matrices: dict, details: dict) -> list[dict
     near = []
     for i, a in enumerate(ids):
         for b in ids[i + 1:]:
-            if key(a, b) in counts["men"]:
+            if key(a, b) in total:
                 continue
-            shared = len(opponents["men"][a] & opponents["men"][b])
+            shared = len(met[a] & met[b])
             if shared >= 60:
                 near.append((shared, a, b))
     if near:
-        near.sort(key=lambda t: (-t[0], t[1], t[2]))
+        # Ties break the way renderMisses() breaks them, so this is the pair on top there.
+        near.sort(key=lambda t: (-t[0], by_id[t[1]]["confed"] != by_id[t[2]]["confed"],
+                                 name(t[1])))
         shared, a, b = near[0]
         add(str(shared),
             f"opponents are on both {name(a)}'s and {name(b)}'s record. The two have "
-            f"never played each other.",
-            "?view=misses", never=[(a, b)])
+            f"never played each other, men or women.",
+            "?view=misses", archive="both", never=[(a, b)])
 
     # 9. The women's archive is a much emptier grid.
     w_played = len(counts["women"])
@@ -982,8 +1055,9 @@ def validate_artifacts(out: Path = OUT, docs: Path | None = None) -> list[str]:
     members_doc = load(out / "members.json")
     members = members_doc.get("members", [])
     need(len(members) >= 200, f"expected ~211 current members, got {len(members)}")
-    need([m["id"] for m in members] == list(range(len(members))),
-         "member ids must be contiguous 0..n-1 in file order")
+    team_ids = load_team_ids()
+    need(all(team_ids.get(m["code"]) == m["id"] for m in members),
+         "member ids must be the permanent ones in data/team_ids.csv")
     need(len({m["name"] for m in members}) == len(members), "duplicate member names")
     for key in ("confederation_order", "data_through", "generated"):
         need(members_doc.get(key), f"members.json is missing {key}")
@@ -1176,9 +1250,46 @@ def check_fixture_sources(out: Path = OUT) -> int:
     return 0
 
 
+def ranking_source_problems(out: Path = OUT, today: date | None = None) -> list[str]:
+    """Which FIFA rankings are being carried forward because their source stopped answering."""
+    doc = json.loads((out / "members.json").read_text(encoding="utf-8"))
+    built = date.fromisoformat(doc["generated"])
+    bad = []
+    for g in ("men", "women"):
+        asked = (doc.get("ranking_checked") or {}).get(g)
+        if not asked:
+            continue                                 # a hand-kept file; nothing to answer
+        days = ((today or built) - date.fromisoformat(asked)).days
+        if days > 1:
+            bad.append(f"{g}: no answer from the ranking source since {asked} ({days} days). "
+                       f"The site is still showing {doc.get(f'ranking_{g}')}. Fix the source, "
+                       f"or supply the ranks by hand in data/ranking_{g}.csv.")
+    return bad
+
+
+def check_ranking_sources(out: Path = OUT, today: date | None = None) -> int:
+    """Warn on every run that is carrying old rankings, and fail one run a week.
+
+    Rankings come out every month or so and stale ones still order the grid sensibly, so
+    this is slower-burning than a dead fixture feed. Failing daily for as long as it took to
+    find a new source would bury any other failure, which has happened here before. Mondays
+    only keeps it from being forgotten without doing that."""
+    today = today or date.today()
+    bad = ranking_source_problems(out, today)
+    fail = bool(bad) and today.weekday() == 0
+    for line in bad:
+        print(f"::{'error' if fail else 'warning'} title=FIFA rankings are stale::{line}",
+              flush=True)
+    if not bad:
+        log("  ranking sources OK")
+    return 1 if fail else 0
+
+
 def main() -> int:
     if "--check-fixtures" in sys.argv:
         return check_fixture_sources()
+    if "--check-rankings" in sys.argv:
+        return check_ranking_sources()
     if "--derive" in sys.argv:
         return derive_only()
 
@@ -1229,6 +1340,7 @@ def main() -> int:
         "confederation_order": CONFED_ORDER,
         "ranking_men": rmeta["ranking_men"],
         "ranking_women": rmeta["ranking_women"],
+        "ranking_checked": rmeta["ranking_checked"],
         "confed_snapshot": rmeta["confed_snapshot"],
         "data_through": data_through,
         "members": members,

@@ -30,6 +30,15 @@ def load(name: str):
     return json.loads((OUT / name).read_text(encoding="utf-8"))
 
 
+def quietly(check, *args):
+    """Run one of the source alarms without printing it. Their output is GitHub workflow
+    commands, so a test exercising a failure would annotate a healthy run with it."""
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):
+        return check(*args)
+
+
 class TestValidator(unittest.TestCase):
     """build.validate_artifacts is the shared gate; run it as a test too."""
 
@@ -78,8 +87,13 @@ class TestMembers(unittest.TestCase):
                          {"UEFA": 55, "CAF": 54, "AFC": 46,
                           "CONCACAF": 35, "OFC": 11, "CONMEBOL": 10})
 
-    def test_ids_are_positional(self):
-        self.assertEqual([m["id"] for m in self.members], list(range(len(self.members))))
+    def test_ids_are_permanent(self):
+        """An id is in every shared link and feed item. Ids used to be positions in the
+        ranking order, and one new ranking pointed links to 64 teams at other countries."""
+        frozen = build.load_team_ids()
+        self.assertEqual({m["code"]: m["id"] for m in self.members}, frozen)
+        # Spot values, so that renumbering the file and the data together still fails.
+        self.assertEqual((frozen["BRA"], frozen["ESP"], frozen["TGA"]), (136, 156, 155))
 
     def test_ranks_are_plausible(self):
         mens = [m["mens_rank"] for m in self.members if m["mens_rank"]]
@@ -212,6 +226,91 @@ class TestEspnQueryShape(unittest.TestCase):
         self.assertGreaterEqual(build.ESPN_PAGE_LIMIT, 500)
 
 
+class TestFirstMeetingDates(unittest.TestCase):
+    """Two teams that have never met often meet twice in a week. ESPN drops the first game
+    once it is played and the archive takes days to list it, and in between the return leg
+    was advertised as the first meeting: twelve times in the 2026 autumn windows."""
+
+    TODAY = build.date(2026, 11, 14)
+
+    def _event(self, day, home, away, name="STATUS_SCHEDULED", completed=False):
+        return {"date": f"{day}T18:00Z",
+                "status": {"type": {"name": name, "completed": completed}},
+                "competitions": [{"competitors": [{"team": {"displayName": home}},
+                                                  {"team": {"displayName": away}}]}]}
+
+    def _collect(self, *events):
+        out = {}
+        build.collect_espn_events(list(events), "Qualifying", self.TODAY, out)
+        return out
+
+    def test_a_return_leg_does_not_replace_the_first(self):
+        for order in (1, -1):
+            legs = [self._event("2026-11-12", "Benin", "Togo", "STATUS_FULL_TIME", True),
+                    self._event("2026-11-16", "Togo", "Benin")][::order]
+            self.assertEqual(self._collect(*legs),
+                             {("Benin", "Togo"): ("2026-11-12", "Qualifying")})
+
+    def test_a_game_that_was_called_off_is_not_a_meeting(self):
+        for name, completed in (("STATUS_POSTPONED", False), ("STATUS_CANCELED", True)):
+            got = self._collect(self._event("2026-11-12", "Benin", "Togo", name, completed),
+                                self._event("2026-11-16", "Togo", "Benin"))
+            self.assertEqual(got[("Benin", "Togo")][0], "2026-11-16")
+
+    def test_a_postponed_game_is_not_on_the_calendar(self):
+        """ESPN leaves it listed under the date it will no longer be played on."""
+        self.assertEqual(
+            self._collect(self._event("2026-11-20", "Benin", "Togo", "STATUS_POSTPONED")), {})
+
+    def test_old_games_are_left_to_the_archive(self):
+        self.assertEqual(
+            self._collect(self._event("2026-01-05", "Benin", "Togo", "STATUS_FULL_TIME", True)),
+            {})
+
+    def test_espn_spellings_are_resolved(self):
+        members = {m["name"] for m in load("members.json")["members"]}
+        self.assertEqual(set(build.ESPN_ALIASES.values()) - members, set())
+        self.assertEqual(self._collect(self._event("2026-11-20", "Kyrgyz Republic", "Benin")),
+                         {("Benin", "Kyrgyzstan"): ("2026-11-20", "Qualifying")})
+
+
+class TestRankingSource(unittest.TestCase):
+    """FotMob began answering 401 on 2026-12-02. The build carried on with the old ranks,
+    relabelled them so nobody could tell, and every run stayed green."""
+
+    MONDAY, TUESDAY = build.date(2026, 12, 28), build.date(2026, 12, 29)
+
+    def _artifact(self, checked):
+        import tempfile
+        d = Path(tempfile.mkdtemp())
+        (d / "members.json").write_text(json.dumps({
+            "generated": "2026-12-28", "ranking_men": "men's ranking 25.11.2026",
+            "ranking_women": "women's ranking 20.10.2026",
+            "ranking_checked": {"men": checked, "women": checked},
+            "members": [{"name": "Spain", "mens_rank": 1, "womens_rank": 1}],
+        }), encoding="utf-8")
+        return d
+
+    def test_quiet_while_the_source_answers(self):
+        self.assertEqual(quietly(build.check_ranking_sources, self._artifact("2026-12-28"), self.MONDAY), 0)
+
+    def test_quiet_for_a_hand_kept_file(self):
+        self.assertEqual(quietly(build.check_ranking_sources, self._artifact(None), self.MONDAY), 0)
+
+    def test_stale_ranks_warn_daily_and_fail_weekly(self):
+        d = self._artifact("2026-11-30")
+        self.assertEqual(len(build.ranking_source_problems(d, self.TUESDAY)), 2)
+        self.assertEqual(quietly(build.check_ranking_sources, d, self.TUESDAY), 0)
+        self.assertEqual(quietly(build.check_ranking_sources, d, self.MONDAY), 1)
+
+    def test_falling_back_keeps_the_edition_and_the_date(self):
+        from unittest import mock
+        d = self._artifact("2026-11-30")
+        with mock.patch.multiple(build, OUT=d, RAW=d, REF=d):
+            self.assertEqual(build.load_ranking("men"),
+                             ({"Spain": 1}, "men's ranking 25.11.2026", "2026-11-30"))
+
+
 class TestFixtureSourceCheck(unittest.TestCase):
     """The refresh commits whatever the build produced, and an empty fixture list is a
     perfectly valid artifact — which is how the feature shipped blank for a month without
@@ -244,7 +343,7 @@ class TestFixtureSourceCheck(unittest.TestCase):
         d = self._artifact({"men": [], "women": [[3, 4, "2030-02-02", "F"]],
                             "sources": {"men": self.ALIVE, "women": self.ALIVE}})
         self.assertEqual(build.fixture_source_problems(d), [])
-        self.assertEqual(build.check_fixture_sources(d), 0)
+        self.assertEqual(quietly(build.check_fixture_sources, d), 0)
 
     def test_a_silent_source_is(self):
         d = self._artifact({"men": [], "women": [[3, 4, "2030-02-02", "F"]],
@@ -252,7 +351,7 @@ class TestFixtureSourceCheck(unittest.TestCase):
         problems = build.fixture_source_problems(d)
         self.assertEqual(len(problems), 1)
         self.assertIn("men", problems[0])
-        self.assertEqual(build.check_fixture_sources(d), 1)
+        self.assertEqual(quietly(build.check_fixture_sources, d), 1)
 
     def test_a_source_that_answers_with_nothing_at_all_is_too(self):
         """A renamed league slug: every request succeeds and every one is empty."""
@@ -430,12 +529,26 @@ class TestFacts(unittest.TestCase):
             g: {(p[0], p[1]): p[2] for p in load(f"matrix_{g}.json")["pairs"]}
             for g in ("men", "women")
         }
+        # What the list views show: the two archives added together.
+        self.counts["both"] = {
+            k: self.counts["men"].get(k, 0) + self.counts["women"].get(k, 0)
+            for k in self.counts["men"].keys() | self.counts["women"].keys()}
+
+    def test_facts_count_the_way_the_page_they_link_to_does(self):
+        """The list views and the single-team page read both archives together. "Canada and
+        Sweden have never played" linked to one of them, and their women have met 13 times."""
+        for f in self.facts:
+            combined = any(v in f["url"] for v in ("oneoffs", "misses", "path", "teams="))
+            self.assertEqual(f["archive"] == "both", combined, f["text"])
+        once = sum(1 for c in self.counts["both"].values() if c == 1)
+        self.assertTrue(any(f["stat"] == f"{once:,}" and "oneoffs" in f["url"]
+                            for f in self.facts), "the one-offs fact should match its page")
 
     def test_the_strip_has_something_to_show(self):
         self.assertGreaterEqual(len(self.facts), 6, "too few facts to be worth rotating")
         for f in self.facts:
             self.assertTrue(f["stat"] and f["text"], f"empty fact: {f}")
-            self.assertIn(f["archive"], ("men", "women"), f"unknown archive: {f}")
+            self.assertIn(f["archive"], ("men", "women", "both"), f"unknown archive: {f}")
             self.assertTrue(f["text"].endswith("."), f"fact should be a sentence: {f}")
             self.assertLess(len(f["text"]), 260, f"too long for the strip: {f}")
 
@@ -542,9 +655,6 @@ class TestReadme(unittest.TestCase):
                 self.never_met(a, b),
                 f"README says {a} have never played {b}, but they now have. "
                 f"Rewrite the opening.")
-        # Named further down, in the Near misses row.
-        self.assertTrue(self.never_met("Canada", "Sweden"),
-                        "README says Canada and Sweden have never played; they now have.")
 
     def test_the_opening_bounds_still_hold(self):
         """The opening states bounds rather than counts, so it does not need editing every
@@ -574,14 +684,21 @@ class TestReadme(unittest.TestCase):
         self.assertGreaterEqual(unmet, 24, f"README says dozens of top-40 pairs have never "
                                            f"met; it is now {unmet}.")
 
+        met = {m["id"]: set() for m in self.members}        # both archives, as the view reads
+        for g in ("men", "women"):
+            for a, b in self.counts[g]:
+                met[a].add(b)
+                met[b].add(a)
+        shared = max(len(met[a] & met[b]) for a, b in itertools.combinations(met, 2)
+                     if b not in met[a])
+        self.assertGreater(shared, 70, f"README says the pair at the top of Near misses "
+                                       f"shares more than seventy opponents; it is {shared}.")
+
         opponents = {}
         for a, b in self.counts["men"]:
             opponents.setdefault(a, set()).add(b)
             opponents.setdefault(b, set()).add(a)
         ids = {m["name"]: m["id"] for m in self.members}
-        shared = len(opponents[ids["Canada"]] & opponents[ids["Sweden"]])
-        self.assertGreater(shared, 70, f"README says Canada and Sweden share more than "
-                                       f"seventy opponents; it is now {shared}.")
 
         tonga = len(opponents[ids["Tonga"]])
         self.assertLessEqual(tonga, 12, f"README says Tonga has played a dozen countries at "
