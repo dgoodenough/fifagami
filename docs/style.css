@@ -575,6 +575,7 @@ body[data-never="1"] #sw-never { background: var(--never-hi); border-color: var(
    The headline prints a number; this prints the reason to care about it. One fact
    at a time, drawn from docs/data/facts.json, each pointing at the view that proves
    it. Sits directly under the headline so it is read before the controls are. */
+#factstrip[hidden] { display: none; }        /* or the display below wins */
 #factstrip {
   flex: none; display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;
   padding: 9px 22px; background: var(--paper); color: var(--ink);

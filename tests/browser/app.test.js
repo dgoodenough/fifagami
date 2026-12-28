@@ -259,3 +259,14 @@ pageTest("the game switch fits a phone", "?view=oneoffs", async page => {
     .map(b => b.textContent));
   assert.deepEqual(cramped, []);
 }, { viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true });
+
+pageTest("the fact strip stays on the grid", "", async page => {
+  const strip = page.locator("#factstrip");
+  await strip.waitFor({ state: "visible" });
+  for (const view of ["fixtures", "oneoffs", "misses", "path"]) {
+    await page.click(`#views [data-view="${view}"]`);
+    assert.ok(await strip.isHidden(), view);
+  }
+  await page.click('#views [data-view="grid"]');
+  assert.ok(await strip.isVisible());
+});
