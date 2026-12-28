@@ -71,24 +71,28 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Look at Wikipedia's ranking tables
+      - name: Fetch both ranking tables in one request
         run: |
           python3 - <<'P'
-          import json, urllib.parse, urllib.request
+          import json, time, urllib.error, urllib.parse, urllib.request
           def api(**q):
-              q |= {"format": "json", "formatversion": "2"}
+              q |= {"format": "json", "formatversion": "2", "maxlag": "5"}
               r = urllib.request.Request("https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode(q),
                                          headers={"User-Agent": "football-rankings-refresh/1.0 (daily; python-urllib)"})
-              with urllib.request.urlopen(r, timeout=30) as f: return json.load(f)
-          pages = api(action="query", list="allpages", apprefix="SportsRankings/", apnamespace=828, aplimit=200)["query"]["allpages"]
-          titles = [p["title"] for p in pages]
-          print("TITLES", titles)
-          for t in titles:
-              if "FIFA" not in t: continue
-              p = api(action="query", prop="revisions", titles=t, rvprop="timestamp|user|comment", rvlimit=40)["query"]["pages"][0]
-              print("PAGE", t)
-              for r in p["revisions"]: print("  REV", r["timestamp"], r.get("user"), (r.get("comment") or "")[:90])
-              c = api(action="query", prop="revisions", titles=t, rvprop="content", rvslots="main")["query"]["pages"][0]["revisions"][0]["slots"]["main"]["content"]
-              print("LEN", len(c)); print("<<<CONTENT", t); print(c); print("CONTENT>>>")
+              for n in range(4):
+                  try:
+                      with urllib.request.urlopen(r, timeout=30) as f:
+                          print("OK attempt", n + 1); return json.load(f)
+                  except urllib.error.HTTPError as e:
+                      wait = e.headers.get("Retry-After"); print("HTTP", e.code, "Retry-After", wait)
+                      time.sleep(min(int(wait or 10), 60))
+          T = "Module:SportsRankings/data/FIFA World Rankings"
+          W = "Module:SportsRankings/data/FIFA Women's World Rankings"
+          d = api(action="query", prop="revisions", titles=T + "|" + W, rvprop="timestamp|content", rvslots="main")
+          for p in d["query"]["pages"]:
+              r = p["revisions"][0]
+              print("<<<CONTENT", p["title"], r["timestamp"]); print(r["slots"]["main"]["content"]); print("CONTENT>>>")
+          time.sleep(5)
+          p = api(action="query", prop="revisions", titles=T, rvprop="timestamp|user|comment", rvlimit=40)["query"]["pages"][0]
+          for r in p["revisions"]: print("  REV", r["timestamp"], r.get("user"), (r.get("comment") or "")[:80])
           P
