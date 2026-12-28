@@ -83,7 +83,7 @@ const mqReduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 /* ---------- small helpers ---------- */
 
 // Every innerHTML in this file interpolates names that came from third-party feeds
-// (martj42, FotMob, ESPN). None of it is attacker-controlled today, but it is not ours
+// (martj42, Wikipedia, ESPN). None of it is attacker-controlled today, but it is not ours
 // either, and it lands in the DOM daily without a human reading the diff.
 function esc(v) {
   return String(v == null ? "" : v).replace(/[&<>"']/g, c => (

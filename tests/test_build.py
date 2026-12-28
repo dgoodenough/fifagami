@@ -3,7 +3,7 @@
 
 The site is a static build committed straight to the repo by a daily GitHub Action, so
 these run in CI *before* that action is allowed to commit: if an upstream source changes
-shape (a renamed FotMob field, a country martj42 respells), the build fails loudly here
+shape (a reworded ranking page, a country martj42 respells), the build fails loudly here
 rather than quietly shipping a wrong grid.
 
     python -m unittest discover -s tests -v
@@ -275,7 +275,7 @@ class TestFirstMeetingDates(unittest.TestCase):
 
 
 class TestRankingSource(unittest.TestCase):
-    """FotMob began answering 401 on 2026-12-02. The build carried on with the old ranks,
+    """FotMob, the source until then, began answering 401 on 2026-12-02. The build carried on with the old ranks,
     relabelled them so nobody could tell, and every run stayed green."""
 
     MONDAY, TUESDAY = build.date(2026, 12, 28), build.date(2026, 12, 29)
@@ -307,8 +307,77 @@ class TestRankingSource(unittest.TestCase):
         from unittest import mock
         d = self._artifact("2026-11-30")
         with mock.patch.multiple(build, OUT=d, RAW=d, REF=d):
-            self.assertEqual(build.load_ranking("men"),
+            self.assertEqual(build.load_ranking("men", {"ESP": "Spain"}),
                              ({"Spain": 1}, "men's ranking 25.11.2026", "2026-11-30"))
+
+
+class TestRankingPage(unittest.TestCase):
+    """The rankings come from a page anyone can edit, so a table is only believed if it is
+    whole and its ranks agree with its points."""
+
+    CODES = {m["code"]: m["name"] for m in load("members.json")["members"]}
+
+    def _page(self, change=None, day="25", month="November", year="2026"):
+        """A page in the shape of the real one; `change` edits the [name, rank, points] rows."""
+        rows = [[name, i, 2000 - i] for i, name in enumerate(self.CODES.values(), 1)]
+        if change:
+            change(rows)
+        theirs = {v: k for k, v in build.RANKING_CODES.items()}
+        return ("local data = {}\n"
+                f"data.updated  = {{ \tday = {day}, \tmonth = '{month}',  year ={year} }}\n"
+                "data.rankings = {\n"
+                + "".join(f'\t{{  "{n}", {r}, -1, {p:.2f} }},\n' for n, r, p in rows)
+                + "}\n\n-- codes\ndata.alias = { \n"
+                + "".join(f'  {{ "{theirs.get(c, c)}",  "{n}" }},\n' for c, n in self.CODES.items())
+                + "}\n")
+
+    def test_reads_every_team_and_the_edition(self):
+        ranks, edition = build.parse_ranking_page(self._page(), "men")
+        self.assertEqual(ranks, {code: i for i, code in enumerate(self.CODES, 1)})
+        self.assertEqual(edition, build.date(2026, 11, 25))
+
+    def test_level_teams_share_a_rank(self):
+        def tie(rows):
+            rows[4][1:] = rows[3][1:]
+        ranks, _ = build.parse_ranking_page(self._page(tie), "men")
+        self.assertEqual(list(ranks.values())[3:6], [4, 4, 6])
+
+    def test_bad_edits_are_rejected(self):
+        def renumbered(rows): rows[0][1], rows[9][1] = rows[9][1], rows[0][1]
+        def promoted(rows): rows.insert(0, rows.pop(150))
+        def cut_short(rows): del rows[60:]
+        def duplicated(rows): rows[7][0] = rows[3][0]
+        def invented(rows): rows[7][0] = "Atlantis"
+        for change in (renumbered, promoted, cut_short, duplicated, invented):
+            with self.subTest(change.__name__), self.assertRaises(ValueError):
+                build.parse_ranking_page(self._page(change), "men")
+        with self.assertRaises(ValueError):
+            build.parse_ranking_page(self._page(year="2099"), "men")
+        with self.assertRaises(ValueError):
+            build.parse_ranking_page("", "men")
+
+    def test_takes_the_newest_revision_that_stood_for_a_day(self):
+        now = build.datetime(2026, 12, 28, 7, 0, tzinfo=build.timezone.utc)
+        def pick(*stamps):
+            got = build.settled_revision([{"timestamp": f"2026-12-{s}:00Z"} for s in stamps], now)
+            return got and got["timestamp"][8:16]
+        self.assertEqual(pick("20T09:00", "13T05:04"), "20T09:00")
+        self.assertEqual(pick("28T06:30", "20T09:00"), "20T09:00", "too new to trust")
+        # Vandalised at 06:50 and put right at 07:10, either side of the cutoff.
+        self.assertEqual(pick("27T07:10", "27T06:50", "20T09:00"), "20T09:00")
+        self.assertIsNone(pick("28T06:30"))
+
+    def test_a_rejected_page_keeps_the_last_ranks(self):
+        import tempfile
+        from unittest import mock
+        d = Path(tempfile.mkdtemp())
+        (d / "ranking_men.json").write_text(json.dumps({"fetched": "2026-12-28", "text": "x"}))
+        (d / "members.json").write_text(json.dumps({
+            "ranking_men": "old edition", "ranking_checked": {"men": "2026-12-20"},
+            "members": [{"name": "Spain", "mens_rank": 1}]}))
+        with mock.patch.multiple(build, OUT=d, RAW=d, REF=d):
+            self.assertEqual(quietly(build.load_ranking, "men", {"ESP": "Spain"}),
+                             ({"Spain": 1}, "old edition", "2026-12-20"))
 
 
 class TestFixtureSourceCheck(unittest.TestCase):

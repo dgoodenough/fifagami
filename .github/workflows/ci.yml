@@ -71,28 +71,25 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: Fetch both ranking tables in one request
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Rebuild against the live sources, publish nothing
         run: |
-          python3 - <<'P'
-          import json, time, urllib.error, urllib.parse, urllib.request
-          def api(**q):
-              q |= {"format": "json", "formatversion": "2", "maxlag": "5"}
-              r = urllib.request.Request("https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode(q),
-                                         headers={"User-Agent": "football-rankings-refresh/1.0 (daily; python-urllib)"})
-              for n in range(4):
-                  try:
-                      with urllib.request.urlopen(r, timeout=30) as f:
-                          print("OK attempt", n + 1); return json.load(f)
-                  except urllib.error.HTTPError as e:
-                      wait = e.headers.get("Retry-After"); print("HTTP", e.code, "Retry-After", wait)
-                      time.sleep(min(int(wait or 10), 60))
-          T = "Module:SportsRankings/data/FIFA World Rankings"
-          W = "Module:SportsRankings/data/FIFA Women's World Rankings"
-          d = api(action="query", prop="revisions", titles=T + "|" + W, rvprop="timestamp|content", rvslots="main")
-          for p in d["query"]["pages"]:
-              r = p["revisions"][0]
-              print("<<<CONTENT", p["title"], r["timestamp"]); print(r["slots"]["main"]["content"]); print("CONTENT>>>")
-          time.sleep(5)
-          p = api(action="query", prop="revisions", titles=T, rvprop="timestamp|user|comment", rvlimit=40)["query"]["pages"][0]
-          for r in p["revisions"]: print("  REV", r["timestamp"], r.get("user"), (r.get("comment") or "")[:80])
+          cp docs/data/members.json /tmp/before.json
+          python build.py --refresh | grep -E "ESPN|rank|WARN|validation"
+          python -m pip install -q pillow && python render_hero.py && python -m unittest discover -s tests 2>&1 | tail -4
+          python build.py --check-rankings; python build.py --check-fixtures
+          python - <<'P'
+          import json, build
+          b = json.load(open("/tmp/before.json")); a = json.load(open("docs/data/members.json"))
+          print("NOW", a["ranking_men"], a["ranking_women"], a["ranking_checked"])
+          old = {m["code"]: m for m in b["members"]}
+          print("IDS SAME", all(old[m["code"]]["id"] == m["id"] for m in a["members"]))
+          for k in ("mens_rank", "womens_rank"): print("CHANGED", k, sum(old[m["code"]][k] != m[k] for m in a["members"]))
+          # Independent check: the page as it stood on 16 Nov against FotMob's 20 Oct women's ranks.
+          r = build.wikipedia_revisions(titles=build.RANKING_PAGES["women"], rvprop="ids|timestamp|content", rvslots="main", rvlimit="1", rvstart="2026-11-16T12:00:00Z")[0]
+          ranks, when = build.parse_ranking_page(r["slots"]["main"]["content"], "women")
+          print("VS FOTMOB", when, len(ranks), "differ:", [(c, n, old[c]["womens_rank"]) for c, n in ranks.items() if old[c]["womens_rank"] != n])
           P
