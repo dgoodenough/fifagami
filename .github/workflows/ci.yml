@@ -67,29 +67,3 @@ jobs:
 
       - name: Drive the page
         run: node --test tests/browser/*.test.js
-
-  probe:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Rebuild against the live sources, publish nothing
-        run: |
-          cp docs/data/members.json /tmp/before.json
-          python build.py --refresh | grep -E "ESPN|rank|WARN|validation"
-          python -m pip install -q pillow && python render_hero.py && python -m unittest discover -s tests 2>&1 | tail -4
-          python build.py --check-rankings; python build.py --check-fixtures
-          python - <<'P'
-          import json, build
-          b = json.load(open("/tmp/before.json")); a = json.load(open("docs/data/members.json"))
-          print("NOW", a["ranking_men"], a["ranking_women"], a["ranking_checked"])
-          old = {m["code"]: m for m in b["members"]}
-          print("IDS SAME", all(old[m["code"]]["id"] == m["id"] for m in a["members"]))
-          for k in ("mens_rank", "womens_rank"): print("CHANGED", k, sum(old[m["code"]][k] != m[k] for m in a["members"]))
-          # Independent check: the page as it stood on 16 Nov against FotMob's 20 Oct women's ranks.
-          r = build.wikipedia_revisions(titles=build.RANKING_PAGES["women"], rvprop="ids|timestamp|content", rvslots="main", rvlimit="1", rvstart="2026-11-16T12:00:00Z")[0]
-          ranks, when = build.parse_ranking_page(r["slots"]["main"]["content"], "women")
-          print("VS FOTMOB", when, len(ranks), "differ:", [(c, n, old[c]["womens_rank"]) for c, n in ranks.items() if old[c]["womens_rank"] != n])
-          P
