@@ -67,3 +67,28 @@ jobs:
 
       - name: Drive the page
         run: node --test tests/browser/*.test.js
+
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look at Wikipedia's ranking tables
+        run: |
+          python3 - <<'P'
+          import json, urllib.parse, urllib.request
+          def api(**q):
+              q |= {"format": "json", "formatversion": "2"}
+              r = urllib.request.Request("https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode(q),
+                                         headers={"User-Agent": "football-rankings-refresh/1.0 (daily; python-urllib)"})
+              with urllib.request.urlopen(r, timeout=30) as f: return json.load(f)
+          pages = api(action="query", list="allpages", apprefix="SportsRankings/", apnamespace=828, aplimit=200)["query"]["allpages"]
+          titles = [p["title"] for p in pages]
+          print("TITLES", titles)
+          for t in titles:
+              if "FIFA" not in t: continue
+              p = api(action="query", prop="revisions", titles=t, rvprop="timestamp|user|comment", rvlimit=40)["query"]["pages"][0]
+              print("PAGE", t)
+              for r in p["revisions"]: print("  REV", r["timestamp"], r.get("user"), (r.get("comment") or "")[:90])
+              c = api(action="query", prop="revisions", titles=t, rvprop="content", rvslots="main")["query"]["pages"][0]["revisions"][0]["slots"]["main"]["content"]
+              print("LEN", len(c)); print("<<<CONTENT", t); print(c); print("CONTENT>>>")
+          P
