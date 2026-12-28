@@ -48,3 +48,22 @@ jobs:
             git diff --stat -- $DETERMINISTIC
             exit 1
           fi
+
+  # The page itself. The data can be perfect while the script that draws it throws, and for
+  # a long time nothing here would have noticed.
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install a browser
+        run: |
+          npm install --no-save --no-audit --no-fund playwright@1.63.0
+          npx playwright install --with-deps chromium
+
+      - name: Drive the page
+        run: node --test tests/browser/*.test.js

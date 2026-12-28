@@ -40,8 +40,8 @@ which is the only view with a sheet to fold; the four lists read both archives e
 | **Grid** | The 211×211 matrix. |
 | **Fixtures** | Pairings that have never met and have a date on the calendar, with a countdown. Also published as a [feed](#syndication). |
 | **One-offs** | Pairings played exactly once across both archives, oldest first. Egypt beat Lithuania 10–0 in 1924 and the two have not met since. |
-| **Near misses** | Pairs that have never met, ranked by opponents they already share. Canada and Sweden have more than seventy in common and have never played. |
-| **Connect** | Tonga has played a dozen countries at most, and still reaches every other national team on earth within three matches. |
+| **Near misses** | Pairs that have never met in either game, ranked by opponents they already share. The pair at the top has more than seventy in common. |
+| **Connect** | Tonga's men have played a dozen countries at most, and still reaches every other national team on earth within three matches. |
 
 ## What it does
 
@@ -53,8 +53,7 @@ which is the only view with a sheet to fold; the four lists read both archives e
 - **Fold it in half and the two land on each other.** *Folded* creases the square along its
   diagonal and brings the women's half down on the men's, pairing for pairing — one triangle,
   in which every cell answers for both games at once: met in both, in the men's only, in the
-  women's only, or in neither. 4,023 pairings have been played by men and not women; 325 the
-  other way. The switch is the fold itself, animated; `prefers-reduced-motion` skips it.
+  women's only, or in neither. The headline counts all four. The switch is the fold itself, animated; `prefers-reduced-motion` skips it.
 - **Click any cell** for every meeting between those two teams, with scores, tournaments and
   the head-to-head record.
 - **Timeline scrubber.** Drag through the years and watch the grid fill in. Press ▶ and it
@@ -103,12 +102,15 @@ neither a current member nor a curated defunct side, mostly non-FIFA territories
 Martinique and Jersey, are excluded, and the build prints all of them.
 
 **Rankings are current and per-gender**, pulled at build time. The publication date is recorded
-in `members.json` and shown in the app footer. About 14 members have never been given a women's
+in `members.json` and shown in the app footer. If the source stops answering, the last ranks
+are kept under their own date and the daily refresh says so. About 14 members have never been given a women's
 ranking; under *Rank by* they sort last on the women's table and on the average, which is an
 average only where there are two numbers to take it of. The default — the better of a team's
 two ranks — always has one.
 
-**The archives have a cut-off.** martj42 updates within a day or two of most internationals.
+**The archives have a cut-off.** The men's usually follows within days of a match; the women's
+can run weeks or months behind. A first meeting ESPN says has been played shows as *result
+pending* until the archive has it, so its return leg is never announced as the first.
 The current cut-off for each is in `members.json` as `data_through`, and in the app footer.
 
 **What counts as "upcoming"** is decided by the browser's date, not the build's, so a fixture
@@ -149,12 +151,16 @@ python -m http.server -d docs 8000
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v
+python -m unittest discover -s tests -v     # the data; standard library only
+
+npm install --no-save playwright@1.63.0     # the page, in a real browser
+npx playwright install chromium
+node --test tests/browser/*.test.js
 ```
 
 A daily GitHub Action commits the build straight to the repo, so nobody reads that diff. The
-suite runs in CI on every push and again inside the refresh workflow before it is allowed to
-commit. `build.py` raises on a structurally broken artifact. The tests catch the subtler drift:
+data suite runs in CI on every push and again inside the refresh workflow before it is allowed
+to commit; the browser suite runs in CI. `build.py` raises on a structurally broken artifact. The tests catch the subtler drift:
 a confederation losing members, the most-played fixture changing identity, the feeds falling
 out of sync, a fact on the landing page that stopped being true when two teams finally met.
 
@@ -163,7 +169,7 @@ out of sync, a fact on the landing page that stopped being true when two teams f
 Upcoming first meetings are published as
 [RSS](https://dgoodenough.github.io/fifagami/feed.xml) and
 [JSON Feed](https://dgoodenough.github.io/fifagami/feed.json). Item ids are stable per
-pair and date, so a reader shows an entry once: when a fixture between two nations that have
+pair and date (team ids are fixed in `data/team_ids.csv`), so a reader shows an entry once: when a fixture between two nations that have
 never met first appears on the calendar. Every item links back to that pairing in the app.
 
 ## Tech
